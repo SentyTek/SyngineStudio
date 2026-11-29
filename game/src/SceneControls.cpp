@@ -24,6 +24,7 @@ void EditorScene::_MoveCameraInDirection(
 }
 
 void EditorScene::UpdateCamera(MovementBindings& movementBindings) {
+    if (!Syngine::Core::viewportHovered) return;
     float realSpeed = cameraSpeed;
     float deltaTime = Syngine::Core::deltaTime;
 

@@ -10,16 +10,19 @@
 #include "Background.h"
 #include "IconManager.hpp"
 #include "SceneControls.h"
+#include "History.h"
 
 #include <Syngine/Syngine.h>
 
 #include <SDL3/SDL.h>
 
+#include "Syngine/Utils/Serializer.h"
 #include "bgfx/bgfx.h"
 #include "imgui/backends/imgui_impl_bgfx.hpp"
 #include "imgui/imgui_internal.h"
 #include "imgui/imgui.h"
 
+#include <cstring>
 #include <memory>
 #include <algorithm>
 #include <cctype>
@@ -44,6 +47,60 @@ uint32_t                   AssetWindow::g_shownAssetsTotalSizeDisk = 0;
 uint32_t                   AssetWindow::g_shownAssetsTotalSizeVFS  = 0;
 AssetDirectory*            AssetWindow::m_currentDirectory         = nullptr;
 std::vector<FavoriteEntry> AssetWindow::g_favorites;
+
+namespace {
+void SetParentWithHistory(Syngine::GameObject& object,
+                          Syngine::GameObject* parent) {
+    if (object.GetParent() == parent) return;
+    if (!object.CanBeParentedTo(parent)) {
+        Syngine::Logger::Warn("Cannot create a cycle in the GameObject hierarchy");
+        return;
+    }
+    if (parent &&
+        (Syngine::GameObjectRegistry::GetGameObjectByID(parent->GetID()) !=
+             parent ||
+         Syngine::GameObjectRegistry::IsRemovalPending(parent->GetID()) ||
+         !parent->GetComponent<Syngine::TransformComponent>() ||
+         Syngine::GameObjectRegistry::IsComponentRemovalPending(
+             parent, Syngine::SYN_COMPONENT_TRANSFORM))) {
+        Syngine::Logger::Error("Cannot parent GameObject: parent is unavailable");
+        return;
+    }
+    if (History::AddAction({ HistoryActionType::UpdateParent, object.GetID() }))
+        object.SetParent(parent);
+}
+
+void RecordObjectUpdate(const Syngine::GameObject& object) {
+    Syngine::Serializer::DataNode data;
+    data["name"] = object.name;
+    data["tags"] = object.GetTags();
+    History::AddAction(
+        { HistoryActionType::UpdateObject, object.GetID(), data });
+}
+
+bool EditObjectText(const char*          label,
+                    std::string&         value,
+                    Syngine::GameObject& object) {
+    std::vector<char> buffer(std::max<size_t>(128, value.size() + 128), '\0');
+    std::copy(value.begin(), value.end(), buffer.begin());
+    const bool changed = ImGui::InputText(
+        label, buffer.data(), buffer.size(), ImGuiInputTextFlags_NoUndoRedo);
+    static ImGuiID editingItem = 0;
+    static bool    recorded    = false;
+    const ImGuiID  item        = ImGui::GetItemID();
+    if (ImGui::IsItemActivated() || (changed && editingItem != item)) {
+        editingItem = item;
+        recorded    = false;
+    }
+    if (!changed || value == buffer.data()) return false;
+    if (!recorded) {
+        RecordObjectUpdate(object);
+        recorded = true;
+    }
+    value = buffer.data();
+    return true;
+}
+} // namespace
 
 void SDLCALL FileDialogCallback(void*              userdata,
                                 const char* const* filelist,
@@ -99,6 +156,13 @@ Syngine::GameObject& UI::_AddGameObject(int type, int shape) {
         gameObject.AddComponent<Syngine::RigidbodyComponent>(params);
     }
     m_selectedObject = &gameObject;
+
+    SynEditor::HistoryAction action;
+    action.type     = SynEditor::HistoryActionType::AddObject;
+    action.objectId = gameObject.GetID();
+    action.data = Syngine::Serializer::Prefab(&gameObject).rootGameObjectData;
+    SynEditor::History::AddAction(action);
+
     return gameObject;
 }
 
@@ -190,6 +254,10 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
         }
 
         if (ImGui::MenuItem("Delete")) {
+            History::AddAction(
+                { HistoryActionType::RemoveObject,
+                  object->GetID(),
+                  Syngine::Serializer::Prefab(object).rootGameObjectData });
             Syngine::GameObjectRegistry::RemoveGameObject(object);
             if (m_selectedObject == object) {
                 m_selectedObject = nullptr;
@@ -210,12 +278,14 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
     if (ImGui::BeginPopup("RenameGameObjectPopup")) {
         static char newName[128] = "";
         if (ImGui::IsWindowAppearing()) {
+            newName[0] = '\0';
             ImGui::SetKeyboardFocusHere();
         }
         ImGui::InputTextWithHint(
             "New Name", object->name.c_str(), newName, IM_ARRAYSIZE(newName));
         if (ImGui::Button("Rename") || ImGui::IsKeyPressed(ImGuiKey_Enter)) {
-            if (strlen(newName) > 0) {
+            if (strlen(newName) > 0 && object->name != newName) {
+                RecordObjectUpdate(*object);
                 object->name = newName;
             }
             ImGui::CloseCurrentPopup();
@@ -239,11 +309,7 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
                 ImGui::AcceptDragDropPayload("SYNGINE_GAMEOBJECT")) {
             Syngine::GameObject* droppedObject =
                 *(Syngine::GameObject**)payload->Data;
-            if (droppedObject && droppedObject != object) {
-                if (droppedObject->CanBeParentedTo(object)) {
-                    object->AddChild(droppedObject);
-                }
-            }
+            if (droppedObject) SetParentWithHistory(*droppedObject, object);
         }
         ImGui::EndDragDropTarget();
     }
@@ -347,7 +413,32 @@ void UI::Shutdown() {
     IconManager::UnloadIcons();
 }
 
+void UI::CancelGizmoEdit() {
+    if (!m_gizmo.IsDragging()) return;
+    const auto& objects = Syngine::GameObjectRegistry::GetAllGameObjects();
+    const bool  exists =
+        std::any_of(objects.begin(), objects.end(), [this](const auto& entry) {
+            return &entry.second == m_gizmoObject;
+        });
+    m_gizmo.Cancel(exists ? m_gizmoObject : nullptr);
+    m_gizmoStart = Syngine::Serializer::DataNode();
+}
+
 void UI::Draw(int frameNum) {
+    const auto& objects = Syngine::GameObjectRegistry::GetAllGameObjects();
+    const auto  exists  = [&objects](const Syngine::GameObject* object) {
+        return std::any_of(
+            objects.begin(), objects.end(), [object](const auto& entry) {
+                return &entry.second == object;
+            });
+    };
+    if (m_selectedObject && !exists(m_selectedObject))
+        m_selectedObject = nullptr;
+    if (m_gizmoObject && !exists(m_gizmoObject)) {
+        m_gizmo.Cancel(nullptr);
+        m_gizmoObject = nullptr;
+        m_gizmoStart  = Syngine::Serializer::DataNode();
+    }
     DrawMainMenuBar();
     DrawMainDockspace();
 
@@ -808,6 +899,7 @@ void UI::DrawScene() {
             m_sceneSettings.tool == Tool::Select) {
             m_gizmo.Cancel(m_gizmoObject);
             m_gizmoObject = m_selectedObject;
+            m_gizmoStart  = Syngine::Serializer::DataNode();
         }
 
         if (m_sceneSettings.tool != Tool::Select && m_selectedObject) {
@@ -830,7 +922,24 @@ void UI::DrawScene() {
             in.snap       = m_sceneSettings.gridSnap;
             in.snapAmount = m_sceneSettings.snapAmount;
 
+            auto* transform =
+                m_selectedObject->GetComponent<Syngine::TransformComponent>();
+            const bool                    wasDragging = m_gizmo.IsDragging();
+            Syngine::Serializer::DataNode before;
+            if (transform && !wasDragging && in.pressed)
+                before = History::CaptureComponent(*transform);
             gizmoConsumed = m_gizmo.Update(m_selectedObject, mode, camPos, in);
+            if (!wasDragging && m_gizmo.IsDragging()) {
+                m_gizmoStart = before;
+            } else if (wasDragging && !m_gizmo.IsDragging()) {
+                if (transform && !m_gizmoStart.IsNull() &&
+                    !History::EqualState(m_gizmoStart,
+                                         History::CaptureComponent(*transform)))
+                    History::AddAction({ HistoryActionType::UpdateComponent,
+                                         m_selectedObject->GetID(),
+                                         m_gizmoStart });
+                m_gizmoStart = Syngine::Serializer::DataNode();
+            }
             m_gizmo.Submit(m_selectedObject, mode, camPos);
         }
     }
@@ -916,7 +1025,7 @@ void UI::DrawHierarchy() {
                 ImGui::AcceptDragDropPayload("SYNGINE_GAMEOBJECT")) {
             auto object = *static_cast<Syngine::GameObject**>(payload->Data);
 
-            if (object) object->SetParent(nullptr);
+            if (object) SetParentWithHistory(*object, nullptr);
         }
 
         ImGui::EndDragDropTarget();
@@ -952,10 +1061,8 @@ void UI::DrawInspector() {
     ImGui::Begin("Inspector", nullptr, m_wFlags);
 
     if (m_selectedObject) {
-        const char* buf = m_selectedObject->name.c_str();
-        if (ImGui::InputText("Name", (char*)buf, 128)) {
-            m_selectedObject->name = std::string(buf);
-        }
+        ImGui::PushID(m_selectedObject->GetID().ToString().c_str());
+        EditObjectText("Name", m_selectedObject->name, *m_selectedObject);
 
         bool active = m_selectedObject->IsActive();
         if (ImGui::Checkbox("Enabled", &active)) {
@@ -966,24 +1073,28 @@ void UI::DrawInspector() {
             auto tags = m_selectedObject->GetTags();
             for (size_t i = 0; i < tags.size(); ++i) {
                 ImGui::PushID(static_cast<int>(i));
-                if (ImGui::InputText("##tag", &tags[i][0], 128)) {
+                if (EditObjectText("##tag", tags[i], *m_selectedObject)) {
                     m_selectedObject->SetTags(tags);
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Remove")) {
+                    RecordObjectUpdate(*m_selectedObject);
                     m_selectedObject->RemoveTag(tags[i]);
                     tags.erase(tags.begin() + i);
                     --i;
                 }
                 ImGui::PopID();
             }
-            if (ImGui::Button("Add Tag")) {
+            if (ImGui::Button("Add Tag") &&
+                !m_selectedObject->HasTag("NewTag")) {
+                RecordObjectUpdate(*m_selectedObject);
                 m_selectedObject->AddTag("NewTag");
             }
         }
         ImGui::Separator();
 
         SynEditor::InspectorRegistry::Draw(*m_selectedObject);
+        ImGui::PopID();
 
         ImGui::Separator();
         if (ImGui::Button("Add Component")) {
@@ -991,68 +1102,79 @@ void UI::DrawInspector() {
         }
 
         if (ImGui::BeginPopup("AddComponentPopup")) {
+            std::vector<HistoryAction> added;
+            auto recordAdded = [&](Syngine::IComponent* component) {
+                if (component)
+                    added.push_back({ HistoryActionType::AddComponent,
+                                      m_selectedObject->GetID(),
+                                      History::CaptureComponent(*component) });
+            };
             if (SelectableWithIcon("Transform", "component/transform")) {
-                if (m_selectedObject) {
-                    m_selectedObject
-                        ->AddComponent<Syngine::TransformComponent>();
-                }
+                recordAdded(m_selectedObject
+                                ->AddComponent<Syngine::TransformComponent>());
             }
             if (SelectableWithIcon("Mesh", "component/mesh")) {
-                if (m_selectedObject) {
-                    m_selectedObject->AddComponent<Syngine::MeshComponent>();
-                }
+                recordAdded(
+                    m_selectedObject->AddComponent<Syngine::MeshComponent>());
             }
             if (SelectableWithIcon("Rigidbody", "component/rigidbody")) {
-                if (m_selectedObject) {
-                    Syngine::RigidbodyParameters p{};
+                Syngine::RigidbodyParameters p{};
+                recordAdded(
                     m_selectedObject->AddComponent<Syngine::RigidbodyComponent>(
-                        p);
-                }
+                        p));
             }
             if (SelectableWithIcon("Billboard", "component/billboard")) {
-                if (m_selectedObject) {
+                recordAdded(
                     m_selectedObject->AddComponent<Syngine::BillboardComponent>(
-                        "", "");
-                }
+                        "", ""));
             }
             if (SelectableWithIcon("Camera", "component/camera")) {
-                if (m_selectedObject) {
-                    m_selectedObject->AddComponent<Syngine::CameraComponent>();
-                    m_selectedObject->GetComponent<Syngine::CameraComponent>()
-                        ->syncToTransform = true;
+                if (auto* camera =
+                        m_selectedObject
+                            ->AddComponent<Syngine::CameraComponent>()) {
+                    camera->syncToTransform = true;
+                    recordAdded(camera);
                 }
             }
             if (SelectableWithIcon("Player Controller",
                                    "component/player_controller")) {
-                if (m_selectedObject) {
-                    m_selectedObject
-                        ->AddComponent<Syngine::TransformComponent>();
-                    m_selectedObject->AddComponent<Syngine::CameraComponent>();
-                    m_selectedObject->AddComponent<Syngine::PlayerComponent>(
+                if (!m_selectedObject->HasComponent(
+                        Syngine::SYN_COMPONENT_PLAYER)) {
+                    recordAdded(
                         m_selectedObject
-                            ->GetComponent<Syngine::CameraComponent>());
+                            ->AddComponent<Syngine::TransformComponent>());
+                    recordAdded(m_selectedObject
+                                    ->AddComponent<Syngine::CameraComponent>());
+                    recordAdded(m_selectedObject
+                                    ->AddComponent<Syngine::PlayerComponent>(
+                                        m_selectedObject->GetComponent<
+                                            Syngine::CameraComponent>()));
                 }
             }
             if (SelectableWithIcon("Zone", "component/zone")) {
-                if (m_selectedObject) {
-                    m_selectedObject->AddComponent<Syngine::ZoneComponent>(
-                        Syngine::ZoneShape::BOX,
+                if (auto* transform =
                         m_selectedObject
-                            ->GetComponent<Syngine::TransformComponent>()
-                            ->GetWorldPosition(),
-                        Syngine::Math::Vector3(1.0f, 1.0f, 1.0f));
+                            ->GetComponent<Syngine::TransformComponent>()) {
+                    recordAdded(
+                        m_selectedObject->AddComponent<Syngine::ZoneComponent>(
+                            Syngine::ZoneShape::BOX,
+                            transform->GetWorldPosition(),
+                            Syngine::Math::Vector3(1.0f, 1.0f, 1.0f)));
+                } else {
+                    Syngine::Logger::Error(
+                        "Cannot add zone without a transform");
                 }
             }
             if (SelectableWithIcon("Directional Light",
                                    "component/directional_light")) {
-                if (m_selectedObject) {
+                recordAdded(
                     m_selectedObject
                         ->AddComponent<Syngine::DirectionalLightComponent>(
                             Syngine::Vector3(0.f, -1.0f, 0.f),
                             Syngine::Vector3(1.0f),
-                            1.0f);
-                }
+                            1.0f));
             }
+            History::AddActions(std::move(added));
             ImGui::EndPopup();
         }
     } else if (m_selectedAsset) {

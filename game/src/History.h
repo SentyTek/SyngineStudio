@@ -1,0 +1,77 @@
+// ╒══════════════════════════ History.h ═╕
+// │ Syngine Studio                       │
+// │ Created 2026-11-24                   │
+// ├──────────────────────────────────────┤
+// │ Copyright (c) SentyTek 2025-2026     │
+// │ Licensed under the MIT License       │
+// ╰──────────────────────────────────────╯
+
+#pragma once
+
+#include <Syngine/Utils/Serializer.h>
+#include <Syngine/Utils/UUID.h>
+
+#include <vector>
+
+namespace Syngine { class IComponent; }
+
+#define SYNINT_MAX_HISTORY 20
+
+namespace SynEditor {
+
+enum class HistoryActionType {
+    AddObject,
+    RemoveObject,
+    UpdateObject, // updating like the name or tags of an object
+    UpdateParent,
+    AddComponent,
+    RemoveComponent,
+    UpdateComponent, // updating the various properties of an object. uses an
+                    // update-in-place approach replacing all the values each
+                    // time an update occurs
+    Group
+};
+
+struct HistoryObjectState {
+    Syngine::UUID                 id;
+    Syngine::UUID                 parentId;
+    Syngine::Serializer::DataNode data;
+    bool                          activeCamera = false;
+    Syngine::UUID                 playerCameraOwnerId;
+};
+
+struct HistoryAction {
+    HistoryActionType type;
+    Syngine::UUID     objectId;
+    // Component actions use the component's Serialize() node, including
+    // "type" and "enabled". Update actions contain the previous state.
+    Syngine::Serializer::DataNode   data;
+    std::vector<HistoryObjectState> objects;
+    Syngine::UUID                   componentParentId;
+    std::vector<Syngine::UUID>      componentChildIds;
+    bool                            activeCamera = false;
+    Syngine::UUID                   playerCameraOwnerId;
+    std::vector<HistoryAction>      actions;
+    Syngine::UUID                   parentId; // Previous parent for UpdateParent.
+};
+
+class History {
+    static std::vector<HistoryAction> m_Actions;
+    static std::vector<HistoryAction> m_RedoActions;
+
+    static bool _Apply(HistoryAction& action, bool undo);
+    static bool _Prepare(HistoryAction& action);
+
+  public:
+    static void Undo();
+    static void Redo();
+    static bool AddAction(const HistoryAction& action);
+    static void AddActions(std::vector<HistoryAction> actions);
+    static Syngine::Serializer::DataNode CaptureComponent(
+        Syngine::IComponent& component);
+    static bool EqualState(const Syngine::Serializer::DataNode& a,
+                           const Syngine::Serializer::DataNode& b);
+    static void Clear();
+};
+
+} // namespace SynEditor

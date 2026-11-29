@@ -89,44 +89,4 @@ class DefaultScene {
             Syngine::Logger::Error("Failed to load scene");
         }
     };
-
-    inline void SunDirLeft() {
-        auto* sunComp = sun->GetComponent<Syngine::DirectionalLightComponent>();
-        if (!sunComp) {
-            Syngine::Logger::Error("Sun component not found on sun GameObject");
-            return;
-        }
-        Math::Vector3 currentDir = sunComp->GetDirectionVector();
-
-        float rotationSpeed = -60.0f; // degrees per second
-        float angleRad      = bx::toRad(rotationSpeed * Core::deltaTime);
-
-        // Rotate around the world's X axis. This simulates the sun
-        // rising/setting.
-        Math::Mat4 mtx;
-        mtx.rotateX(angleRad);
-        Math::Vec3 dirVec = currentDir;
-        dirVec            = (dirVec * mtx).normalized().xyz();
-        sunComp->SetDirectionVector(dirVec);
-    }
-
-    inline void SunDirRight() {
-        auto* sunComp = sun->GetComponent<Syngine::DirectionalLightComponent>();
-        if (!sunComp) {
-            Syngine::Logger::Error("Sun component not found on sun GameObject");
-            return;
-        }
-        Math::Vector3 currentDir = sunComp->GetDirectionVector();
-
-        float rotationSpeed = 60.0f; // degrees per second
-        float angleRad      = bx::toRad(rotationSpeed * Core::deltaTime);
-
-        // Rotate around the world's X axis. This simulates the sun
-        // rising/setting.
-        Math::Mat4 mtx;
-        mtx.rotateX(angleRad);
-        Math::Vec3 dirVec = currentDir;
-        dirVec            = (dirVec * mtx).normalized().xyz();
-        sunComp->SetDirectionVector(dirVec);
-    }
 };

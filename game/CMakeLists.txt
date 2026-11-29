@@ -16,6 +16,7 @@ SyngineGame(${EXECUTABLE_NAME}
         src/IconManager.cpp
         src/AssetWindow.cpp
         src/TransformGizmo.cpp
+        src/History.cpp
 )
 
 add_subdirectory(lib/tpl)

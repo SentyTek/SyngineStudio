@@ -9,12 +9,14 @@
 #pragma once
 
 #include "IconManager.hpp"
+#include "History.h"
 #include "Syngine/GameObjects/Component.h"
 #include "Syngine/GameObjects/Components/ZoneComponent.h"
 #include "Syngine/Graphics/Rendering/Renderer.h"
 #include <Syngine/Syngine.h>
 #include <cfloat>
 #include <imgui/imgui.h>
+#include <imgui/imgui_internal.h>
 #include <stdbool.h>
 
 #define JOLTMOTION_TO_STRING(motion)                                           \
@@ -66,9 +68,50 @@ class InspectorRegistry {
     }
 
     inline static void Draw(Syngine::GameObject& object) {
+        static ImGuiID recordedItem = 0;
+        if (ImGui::GetActiveID() != recordedItem) recordedItem = 0;
         for (auto& [typeID, func] : m_componentInspectors) {
-            if (object.HasComponent(typeID)) {
+            auto* component = object.GetComponent(typeID);
+            if (component &&
+                !Syngine::GameObjectRegistry::IsComponentRemovalPending(
+                    &object, typeID)) {
+                auto before = History::CaptureComponent(*component);
+                std::vector<std::pair<Syngine::GameObject*,
+                                      Syngine::Serializer::DataNode>>
+                    otherCameras;
+                if (typeID == Syngine::SYN_COMPONENT_CAMERA) {
+                    for (auto* other :
+                         Syngine::GameObjectRegistry::GetGameObjectsWithComponent(
+                             typeID)) {
+                        if (other != &object)
+                            otherCameras.emplace_back(
+                                other, History::CaptureComponent(
+                                           *other->GetComponent(typeID)));
+                    }
+                }
                 func(&object);
+                if (!Syngine::GameObjectRegistry::IsComponentRemovalPending(
+                        &object, typeID)) {
+                    std::vector<HistoryAction> changes;
+                    if (!History::EqualState(before,
+                                             History::CaptureComponent(*component)))
+                        changes.push_back({ HistoryActionType::UpdateComponent,
+                                            object.GetID(), before });
+                    for (const auto& [other, state] : otherCameras) {
+                        if (!History::EqualState(
+                                state, History::CaptureComponent(
+                                           *other->GetComponent(typeID))))
+                            changes.push_back({ HistoryActionType::UpdateComponent,
+                                                other->GetID(), state });
+                    }
+                    if (!changes.empty()) {
+                        const ImGuiID active = ImGui::GetActiveID();
+                        if (!active || active != recordedItem) {
+                            History::AddActions(std::move(changes));
+                            recordedItem = active;
+                        }
+                    }
+                }
                 ImGui::Separator();
             }
         }
@@ -84,6 +127,15 @@ class InspectorWidgets {
     inline static bool                 s_objectLocalState = false;
     inline static bool                 s_rotEditing       = false;
     inline static Syngine::Vector3     s_rotCacheDegs;
+
+    inline static void RemoveComponent(Syngine::GameObject& object,
+                                       Syngine::ComponentTypeID type) {
+        auto* component = object.GetComponent(type);
+        if (!component) return;
+        History::AddAction({ HistoryActionType::RemoveComponent, object.GetID(),
+                             History::CaptureComponent(*component) });
+        object.RemoveComponent(type);
+    }
 
     // helper function to create the custom collapsing header
     template <typename F, typename G>
@@ -197,15 +249,15 @@ class InspectorWidgets {
                "docs/api/transformcomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_TRANSFORM);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_TRANSFORM);
                 return;
             },
             &enabled);
+        tcomp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_TRANSFORM)) {
             ImGui::PopID();
             return;
         }
-        tcomp->SetEnabled(enabled);
 
         ImGui::Indent();
 
@@ -287,17 +339,17 @@ class InspectorWidgets {
                "docs/api/directionallightcomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(
+                RemoveComponent(*object,
                     Syngine::SYN_COMPONENT_LIGHT_DIRECTIONAL);
                 return;
             },
             &enabled);
+        dlight->SetEnabled(enabled);
         if (!open ||
             !object->HasComponent(Syngine::SYN_COMPONENT_LIGHT_DIRECTIONAL)) {
             ImGui::PopID();
             return;
         }
-        dlight->SetEnabled(enabled);
 
         ImGui::Indent();
 
@@ -341,15 +393,15 @@ class InspectorWidgets {
                "docs/api/meshcomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_MESH);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_MESH);
                 return;
             },
             &enabled);
+        meshComp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_MESH)) {
             ImGui::PopID();
             return;
         }
-        meshComp->SetEnabled(enabled);
 
         ImGui::Indent();
         std::string bundlePath   = meshComp->GetBundlePath();
@@ -395,15 +447,15 @@ class InspectorWidgets {
                "docs/api/rigidbodycomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_RIGIDBODY);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_RIGIDBODY);
                 return;
             },
             &enabled);
+        rigidBodyComp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_RIGIDBODY)) {
             ImGui::PopID();
             return;
         }
-        rigidBodyComp->SetEnabled(enabled);
 
         ImGui::Indent();
 
@@ -754,9 +806,9 @@ class InspectorWidgets {
                     drawShapeWidget(part.shape, i);
 
                     float* pos = part.position.data();
-                    float* rot = Syngine::Vector3(part.rotation.toEulerAngles())
-                                     .toDegs()
-                                     .data();
+                    auto partRotation = Syngine::Vector3(
+                        part.rotation.toEulerAngles()).toDegs();
+                    float* rot = partRotation.data();
                     if (ImGui::DragFloat3(
                             "Position", pos, 0.1f, -1000.0f, 1000.0f)) {
                         part.position           = { pos[0], pos[1], pos[2] };
@@ -809,7 +861,7 @@ class InspectorWidgets {
                "docs/api/zonecomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_ZONE);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_ZONE);
                 return;
             },
             &enabled);
@@ -826,8 +878,10 @@ class InspectorWidgets {
 
         ImGui::Indent();
 
-        float*             pos     = zoneComp->GetPosition().data();
-        float*             size    = zoneComp->GetSize().data();
+        auto               position = zoneComp->GetPosition();
+        auto               dimensions = zoneComp->GetSize();
+        float*             pos     = position.data();
+        float*             size    = dimensions.data();
         bool               oneShot = zoneComp->IsOneShot();
         Syngine::ZoneShape shape   = zoneComp->GetShape();
 
@@ -865,7 +919,12 @@ class InspectorWidgets {
             for (size_t i = 0; i < tags.size(); ++i) {
                 ImGui::PushID(
                     static_cast<int>(i)); // Push a unique ID for each tag
-                if (ImGui::InputText("##tag", &tags[i][0], 128)) {
+                std::vector<char> buffer(
+                    std::max<size_t>(128, tags[i].size() + 128), '\0');
+                std::copy(tags[i].begin(), tags[i].end(), buffer.begin());
+                if (ImGui::InputText("##tag", buffer.data(), buffer.size(),
+                                     ImGuiInputTextFlags_NoUndoRedo)) {
+                    tags[i] = buffer.data();
                     zoneComp->SetTags(tags);
                 }
                 ImGui::SameLine();
@@ -905,10 +964,11 @@ class InspectorWidgets {
                "docs/api/cameracomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_CAMERA);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_CAMERA);
                 return;
             },
             &enabled);
+        cameraComp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_CAMERA)) {
             ImGui::PopID();
             return;
@@ -916,8 +976,10 @@ class InspectorWidgets {
 
         ImGui::Indent();
 
-        float* pos             = cameraComp->GetPosition().data();
-        float* angles          = cameraComp->GetAngles().data();
+        auto position          = cameraComp->GetPosition();
+        auto cameraAngles      = cameraComp->GetAngles();
+        float* pos             = position.data();
+        float* angles          = cameraAngles.data();
         float  fov             = cameraComp->GetFOV();
         float  nearClip        = cameraComp->GetNearPlane();
         float  farClip         = cameraComp->GetFarPlane();
@@ -982,10 +1044,11 @@ class InspectorWidgets {
                "docs/api/billboardcomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_BILLBOARD);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_BILLBOARD);
                 return;
             },
             &enabled);
+        billboardComp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_BILLBOARD)) {
             ImGui::PopID();
             return;
@@ -994,7 +1057,8 @@ class InspectorWidgets {
         ImGui::Indent();
 
         Syngine::BillboardMode mode = billboardComp->GetMode();
-        float*                 rot  = billboardComp->GetRot().toDegs().data();
+        auto                   rotation = billboardComp->GetRot().toDegs();
+        float*                 rot  = rotation.data();
         std::string            bundlePath  = billboardComp->GetBundlePath();
         std::string            texturePath = billboardComp->GetTexturePath();
 
@@ -1049,15 +1113,15 @@ class InspectorWidgets {
                "docs/api/playercomponent_doc.md",
             resetFunc,
             [&object]() {
-                object->RemoveComponent(Syngine::SYN_COMPONENT_PLAYER);
+                RemoveComponent(*object, Syngine::SYN_COMPONENT_PLAYER);
                 return;
             },
             &enabled);
+        playerComp->SetEnabled(enabled);
         if (!open || !object->HasComponent(Syngine::SYN_COMPONENT_PLAYER)) {
             ImGui::PopID();
             return;
         }
-        playerComp->SetEnabled(enabled);
 
         ImGui::Indent();
 
@@ -1111,9 +1175,12 @@ class InspectorWidgets {
         if (ImGui::SliderFloat("Slide FOV", &slideFov, 0.f, 180.f)) haveAnyChanged = true;
         if (ImGui::SliderFloat("Slide Decay", &slideDecay, 0.f, 5.f)) haveAnyChanged = true;
         if (ImGui::SliderFloat("Slide Speed Multiplier", &slideSpeedMult, 0.f, 5.f)) haveAnyChanged = true;
-        standHeight  = Syngine::Math::Clampf(standHeight, playerRadius * 2.f + 0.01f, 10.f);
-        crouchHeight = Syngine::Math::Clampf(crouchHeight, playerRadius * 2.f + 0.01f, 10.f);
-        playerRadius = Syngine::Math::Clampf(playerRadius, 0.01f, 9.f);
+        if (haveAnyChanged) {
+            standHeight  = Syngine::Math::Clampf(standHeight, playerRadius * 2.f + 0.01f, 10.f);
+            crouchHeight = Syngine::Math::Clampf(crouchHeight, playerRadius * 2.f + 0.01f, 10.f);
+            playerRadius = Syngine::Math::Clampf(playerRadius, 0.01f, 9.f);
+        }
+        playerComp->maxPitchAngle  = maxPitchAngle;
         playerComp->sprintMult     = sprintMult;
         playerComp->crouchSpeed    = crouchSpeed;
         playerComp->moveSpeed      = moveSpeed;

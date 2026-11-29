@@ -13,3 +13,4 @@
 #include "Process.hpp"
 #include "SceneControls.h"
 #include "UI.hpp"
+#include "History.h"

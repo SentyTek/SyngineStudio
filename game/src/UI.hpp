@@ -31,6 +31,7 @@ class UI {
     Syngine::GameObject* m_selectedObject = nullptr;
     Syngine::GameObject* m_gizmoObject    = nullptr;
     TransformGizmo       m_gizmo;
+    Syngine::Serializer::DataNode m_gizmoStart;
     AssetInfo*           m_selectedAsset  = nullptr;
 
     bool _DrawHierarchyNode(Syngine::GameObject* object,
@@ -117,6 +118,7 @@ class UI {
     void DrawInspector();
     void DrawAssets();
     void DrawConsole();
+    void CancelGizmoEdit();
 
     static bool ConfigFileExists;
 

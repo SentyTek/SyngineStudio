@@ -10,9 +10,22 @@
 
 #include "Editor.h"
 
+#include "imgui/imgui_internal.h"
+
 #include <string>
 
 using namespace Syngine;
+
+namespace {
+void FinishHistoryEdit() {
+    if (!ImGui::GetCurrentContext()) return;
+    auto& context = *ImGui::GetCurrentContext();
+    if (context.ActiveId != 0 &&
+        (context.ActiveId != context.InputTextState.ID ||
+         (context.InputTextState.Flags & ImGuiInputTextFlags_NoUndoRedo)))
+        ImGui::ClearActiveID();
+}
+} // namespace
 
 int AppMain(int argc, char* argv[]) {
     bool skipCmake = false;
@@ -140,24 +153,36 @@ int AppMain(int argc, char* argv[]) {
     };
 
     InputAction::RegisterAction(
-        "editor.sun.right",
-        "Move Sun Right",
-        "editor",
-        KeyBinding(Syngine::Scancode::RIGHT),
-        { .onPressed = [&defaultScene]() { defaultScene.SunDirRight(); } });
-    InputAction::RegisterAction(
-        "editor.sun.left",
-        "Move Sun Left",
-        "editor",
-        KeyBinding(Syngine::Scancode::LEFT),
-        { .onPressed = [&defaultScene]() { defaultScene.SunDirLeft(); } });
-    InputAction::RegisterAction(
         "editor.rightMouseButtonHandling",
         "Editor Mouse",
         "editor",
         KeyBinding(MouseButton::RIGHT),
         { .onPressed  = EditorScene::HandleRMouseButtonDown,
           .onReleased = EditorScene::HandleRMouseButtonUp });
+
+    InputAction::RegisterAction(
+        "editor.undo",
+        "Undo",
+        "editor",
+        KeyBinding(
+            KeyShortcut(Syngine::Scancode::Z, Syngine::Keymod::LEFT_CONTROL)),
+        { .onPressed = [&editorUi]() {
+            FinishHistoryEdit();
+            editorUi.CancelGizmoEdit();
+            SynEditor::History::Undo();
+        } });
+    InputAction::RegisterAction(
+        "editor.redo",
+        "Redo",
+        "editor",
+        KeyBinding(KeyShortcut(Syngine::Scancode::Z,
+                               Syngine::Keymod::LEFT_SHIFT +
+                                   Syngine::Keymod::LEFT_CONTROL)),
+        { .onPressed = [&editorUi]() {
+            FinishHistoryEdit();
+            editorUi.CancelGizmoEdit();
+            SynEditor::History::Redo();
+        } });
 
     InputAction::RegisterMouseMoveEvent(EditorScene::HandleMouseMovement);
     InputAction::RegisterScrollEvent(EditorScene::HandleMouseScroll);
