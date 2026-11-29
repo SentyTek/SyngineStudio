@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <charconv>
 #include <utility>
+#include <cstdint>
 
 namespace SynEditor {
 using namespace Syngine;
@@ -272,8 +273,8 @@ bool RestoreComponentRelations(const HistoryAction& action,
 bool History::_Apply(HistoryAction& action, bool undo) {
     switch (action.type) {
     case HistoryActionType::Group: {
-        size_t applied = 0;
-        const auto index = [&](size_t i) {
+        size_t     applied = 0;
+        const auto index   = [&](size_t i) {
             return undo ? action.actions.size() - 1 - i : i;
         };
         for (; applied < action.actions.size(); ++applied) {
@@ -281,7 +282,8 @@ bool History::_Apply(HistoryAction& action, bool undo) {
                 while (applied > 0) {
                     --applied;
                     if (!_Apply(action.actions[index(applied)], !undo))
-                        Logger::Error("Cannot roll back component history group");
+                        Logger::Error(
+                            "Cannot roll back component history group");
                 }
                 return false;
             }
@@ -342,13 +344,14 @@ bool History::_Apply(HistoryAction& action, bool undo) {
             GameObjectRegistry::IsComponentRemovalPending(
                 object, SYN_COMPONENT_TRANSFORM) ||
             (action.parentId != Syngine::UUID{} &&
-             (!parent || GameObjectRegistry::IsRemovalPending(action.parentId) ||
+             (!parent ||
+              GameObjectRegistry::IsRemovalPending(action.parentId) ||
               !parent->GetComponent<TransformComponent>() ||
               GameObjectRegistry::IsComponentRemovalPending(
                   parent, SYN_COMPONENT_TRANSFORM))) ||
             !object->CanBeParentedTo(parent)) {
-            Logger::Error(
-                "Cannot restore GameObject parent: target is unavailable or invalid");
+            Logger::Error("Cannot restore GameObject parent: target is "
+                          "unavailable or invalid");
             return false;
         }
         auto* previous = object->GetParent();
@@ -455,11 +458,10 @@ bool History::_Prepare(HistoryAction& action) {
             return false;
         }
         auto* parent = object->GetParent();
-        if (parent &&
-            (FindObject(parent->GetID()) != parent ||
-             GameObjectRegistry::IsRemovalPending(parent->GetID()) ||
-             GameObjectRegistry::IsComponentRemovalPending(
-                 parent, SYN_COMPONENT_TRANSFORM))) {
+        if (parent && (FindObject(parent->GetID()) != parent ||
+                       GameObjectRegistry::IsRemovalPending(parent->GetID()) ||
+                       GameObjectRegistry::IsComponentRemovalPending(
+                           parent, SYN_COMPONENT_TRANSFORM))) {
             Logger::Error("Cannot record unavailable GameObject parent");
             return false;
         }
@@ -496,13 +498,14 @@ void History::AddActions(std::vector<HistoryAction> actions) {
         return;
     }
     HistoryAction group{};
-    group.type = HistoryActionType::Group;
+    group.type    = HistoryActionType::Group;
     group.actions = std::move(actions);
     AddAction(group);
 }
 
 Serializer::DataNode History::CaptureComponent(IComponent& component) {
-    return ::SynEditor::CaptureComponent(component, component.GetComponentType());
+    return ::SynEditor::CaptureComponent(component,
+                                         component.GetComponentType());
 }
 
 bool History::EqualState(const Serializer::DataNode& a,
