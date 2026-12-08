@@ -41,6 +41,8 @@ class UI {
     bool _ContainsInsensitive(const std::string& text, const char* searchText);
     void _RegisterInspectorWidgets();
     Syngine::GameObject& _AddGameObject(int type, int shape);
+    void _DeleteGameObject(Syngine::GameObject* object);
+    void _DuplicateSelectedObject();
 
     struct LogMessage {
         std::string message;

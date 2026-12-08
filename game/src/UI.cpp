@@ -53,7 +53,8 @@ void SetParentWithHistory(Syngine::GameObject& object,
                           Syngine::GameObject* parent) {
     if (object.GetParent() == parent) return;
     if (!object.CanBeParentedTo(parent)) {
-        Syngine::Logger::Warn("Cannot create a cycle in the GameObject hierarchy");
+        Syngine::Logger::Warn(
+            "Cannot create a cycle in the GameObject hierarchy");
         return;
     }
     if (parent &&
@@ -63,7 +64,8 @@ void SetParentWithHistory(Syngine::GameObject& object,
          !parent->GetComponent<Syngine::TransformComponent>() ||
          Syngine::GameObjectRegistry::IsComponentRemovalPending(
              parent, Syngine::SYN_COMPONENT_TRANSFORM))) {
-        Syngine::Logger::Error("Cannot parent GameObject: parent is unavailable");
+        Syngine::Logger::Error(
+            "Cannot parent GameObject: parent is unavailable");
         return;
     }
     if (History::AddAction({ HistoryActionType::UpdateParent, object.GetID() }))
@@ -99,6 +101,12 @@ bool EditObjectText(const char*          label,
     }
     value = buffer.data();
     return true;
+}
+
+void FocusCurrentWindowOnRightClick() {
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows) &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        ImGui::SetWindowFocus();
 }
 } // namespace
 
@@ -254,14 +262,7 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
         }
 
         if (ImGui::MenuItem("Delete")) {
-            History::AddAction(
-                { HistoryActionType::RemoveObject,
-                  object->GetID(),
-                  Syngine::Serializer::Prefab(object).rootGameObjectData });
-            Syngine::GameObjectRegistry::RemoveGameObject(object);
-            if (m_selectedObject == object) {
-                m_selectedObject = nullptr;
-            }
+            _DeleteGameObject(object);
         }
         ImGui::EndPopup();
     }
@@ -370,7 +371,8 @@ void UI::Setup(std::string projectName, scl::path projectDirectory) {
         "editor.tool.eyedropper",
         "Eyedropper Tool",
         "Tools",
-        Syngine::KeyBinding(Syngine::Scancode::NUM_1),
+        Syngine::KeyBinding(Syngine::KeyShortcut(Syngine::Scancode::NUM_1,
+                                                 Syngine::Keymod::NONE)),
         { .onPressed = [this]() {
             if (!ImGui::GetIO().WantTextInput)
                 m_sceneSettings.tool = Tool::Select;
@@ -379,7 +381,8 @@ void UI::Setup(std::string projectName, scl::path projectDirectory) {
         "editor.tool.translate",
         "Translate Tool",
         "Tools",
-        Syngine::KeyBinding(Syngine::Scancode::NUM_2),
+        Syngine::KeyBinding(Syngine::KeyShortcut(Syngine::Scancode::NUM_2,
+                                                 Syngine::Keymod::NONE)),
         { .onPressed = [this]() {
             if (!ImGui::GetIO().WantTextInput)
                 m_sceneSettings.tool = Tool::Move;
@@ -388,7 +391,8 @@ void UI::Setup(std::string projectName, scl::path projectDirectory) {
         "editor.tool.rotate",
         "Rotate Tool",
         "Tools",
-        Syngine::KeyBinding(Syngine::Scancode::NUM_3),
+        Syngine::KeyBinding(Syngine::KeyShortcut(Syngine::Scancode::NUM_3,
+                                                 Syngine::Keymod::NONE)),
         { .onPressed = [this]() {
             if (!ImGui::GetIO().WantTextInput)
                 m_sceneSettings.tool = Tool::Rotate;
@@ -397,11 +401,29 @@ void UI::Setup(std::string projectName, scl::path projectDirectory) {
         "editor.tool.scale",
         "Scale Tool",
         "Tools",
-        Syngine::KeyBinding(Syngine::Scancode::NUM_4),
+        Syngine::KeyBinding(Syngine::KeyShortcut(Syngine::Scancode::NUM_4,
+                                                 Syngine::Keymod::NONE)),
         { .onPressed = [this]() {
             if (!ImGui::GetIO().WantTextInput)
                 m_sceneSettings.tool = Tool::Scale;
         } });
+}
+
+void UI::_DeleteGameObject(Syngine::GameObject* object) {
+    if (!object) return;
+    History::AddAction({ HistoryActionType::RemoveObject, object->GetID() });
+    Syngine::GameObjectRegistry::RemoveGameObject(object);
+    if (m_selectedObject == object) m_selectedObject = nullptr;
+}
+
+void UI::_DuplicateSelectedObject() {
+    if (!m_selectedObject) return;
+    Syngine::GameObject& clone =
+        Syngine::GameObjectRegistry::CloneGameObject(*m_selectedObject);
+    if (Syngine::GameObject* parent = m_selectedObject->GetParent())
+        clone.SetParent(parent);
+    m_selectedObject = &clone;
+    History::AddAction({ HistoryActionType::AddObject, clone.GetID() });
 }
 
 void UI::Shutdown() {
@@ -447,6 +469,28 @@ void UI::Draw(int frameNum) {
     DrawInspector();
     DrawConsole();
     DrawAssets();
+
+    ImGuiIO&   io = ImGui::GetIO();
+    const bool shortcutsEnabled =
+        !io.WantTextInput &&
+        !ImGui::IsPopupOpen(nullptr,
+                            ImGuiPopupFlags_AnyPopupId |
+                                ImGuiPopupFlags_AnyPopupLevel);
+    if (shortcutsEnabled) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete) && m_selectedObject)
+            _DeleteGameObject(m_selectedObject);
+        if (io.KeyMods == ImGuiMod_Shift) {
+            if (ImGui::IsKeyPressed(ImGuiKey_1))
+                ImGui::SetWindowFocus("Hierarchy");
+            if (ImGui::IsKeyPressed(ImGuiKey_2))
+                ImGui::SetWindowFocus("Inspector");
+            if (ImGui::IsKeyPressed(ImGuiKey_3))
+                ImGui::SetWindowFocus("Assets");
+            if (ImGui::IsKeyPressed(ImGuiKey_4))
+                ImGui::SetWindowFocus("Console");
+            if (ImGui::IsKeyPressed(ImGuiKey_5)) ImGui::SetWindowFocus("Scene");
+        }
+    }
 
     Syngine::DebugModes debug = Syngine::Core::GetDebugMode();
     debug.WireframeObjects.clear();
@@ -608,23 +652,23 @@ void UI::DrawMainMenuBar() {
         }
 
         if (ImGui::BeginMenu("View")) {
-            if (ImGui::MenuItem("Hierarchy")) {
+            if (ImGui::MenuItem("Hierarchy", "Shift+1")) {
                 // Toggle Hierarchy window
                 ImGui::SetWindowFocus("Hierarchy");
             }
-            if (ImGui::MenuItem("Inspector")) {
+            if (ImGui::MenuItem("Inspector", "Shift+2")) {
                 // Toggle Inspector window
                 ImGui::SetWindowFocus("Inspector");
             }
-            if (ImGui::MenuItem("Assets")) {
+            if (ImGui::MenuItem("Assets", "Shift+3")) {
                 // Toggle Assets window
                 ImGui::SetWindowFocus("Assets");
             }
-            if (ImGui::MenuItem("Console")) {
+            if (ImGui::MenuItem("Console", "Shift+4")) {
                 // Toggle Console window
                 ImGui::SetWindowFocus("Console");
             }
-            if (ImGui::MenuItem("Scene")) {
+            if (ImGui::MenuItem("Scene", "Shift+5")) {
                 // Toggle Scene window
                 ImGui::SetWindowFocus("Scene");
             }
@@ -688,6 +732,7 @@ void UI::DrawScene() {
     static bool viewPortActive  = false;
     static bool viewPortHovered = false;
     ImGui::Begin("Scene", nullptr, m_wFlags);
+    FocusCurrentWindowOnRightClick();
 
     // Scene controls buttons
     {
@@ -976,6 +1021,7 @@ void UI::DrawScene() {
 
 void UI::DrawHierarchy() {
     ImGui::Begin("Hierarchy", nullptr, m_wFlags);
+    FocusCurrentWindowOnRightClick();
 
     if (ImGui::Button("+")) {
         ImGui::OpenPopup("AddGameObjectPopup");
@@ -1033,7 +1079,7 @@ void UI::DrawHierarchy() {
 
     if (ImGui::BeginPopupContextWindow(nullptr,
                                        ImGuiPopupFlags_NoOpenOverItems)) {
-        if (ImGui::MenuItem("Add Empty GameObject")) {
+        if (ImGui::MenuItem("Add Empty GameObject", "Ctrl+A")) {
             _AddGameObject(0, -1);
         }
         if (ImGui::MenuItem("Add Cube")) {
@@ -1054,11 +1100,25 @@ void UI::DrawHierarchy() {
 
     ImGui::EndChild();
 
+    ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput &&
+        !ImGui::IsPopupOpen(nullptr,
+                            ImGuiPopupFlags_AnyPopupId |
+                                ImGuiPopupFlags_AnyPopupLevel) &&
+        io.KeyMods == ImGuiMod_Ctrl &&
+        ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_A, false))
+            _AddGameObject(0, -1);
+        if (ImGui::IsKeyPressed(ImGuiKey_D))
+            _DuplicateSelectedObject();
+    }
+
     ImGui::End();
 }
 
 void UI::DrawInspector() {
     ImGui::Begin("Inspector", nullptr, m_wFlags);
+    FocusCurrentWindowOnRightClick();
 
     if (m_selectedObject) {
         ImGui::PushID(m_selectedObject->GetID().ToString().c_str());
@@ -1215,6 +1275,7 @@ void UI::DrawAssets() {
                  nullptr,
                  m_wFlags | ImGuiWindowFlags_NoScrollbar |
                      ImGuiWindowFlags_NoScrollWithMouse);
+    FocusCurrentWindowOnRightClick();
 
     const float           rowHeight = ImGui::GetFrameHeightWithSpacing();
     const AssetDirectory* currentDirectory =
@@ -1352,6 +1413,7 @@ void UI::DrawAssets() {
 
 void UI::DrawConsole() {
     ImGui::Begin("Console", nullptr, m_wFlags);
+    FocusCurrentWindowOnRightClick();
 
     if (ImGui::Button("Clear")) {
         m_logMessages.clear();
