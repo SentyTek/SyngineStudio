@@ -17,6 +17,7 @@ SyngineGame(${EXECUTABLE_NAME}
         src/AssetWindow.cpp
         src/TransformGizmo.cpp
         src/History.cpp
+        src/ProjectSelector.cpp
 )
 
 add_subdirectory(lib/tpl)

@@ -8,6 +8,7 @@
 #pragma once
 #include <string>
 #include <memory>
+#include <mutex>
 
 #include "../lib/tpl/process.hpp"
 
@@ -15,8 +16,10 @@ namespace SynEditor {
 class Process {
     std::unique_ptr<TinyProcessLib::Process> m_process;
     std::string                              m_output;
+    mutable std::mutex                       m_outputMutex;
 
   public:
+    ~Process();
     void Start(std::string command, std::string workingDirectory = "");
     void Kill();
 
@@ -24,7 +27,7 @@ class Process {
     int  GetExitCode() const;
     void Wait();
 
-    const std::string& Output() const;
+    std::string Output() const;
 };
 
 } // namespace SynEditor

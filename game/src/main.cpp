@@ -9,7 +9,10 @@
 #include <Syngine/Syngine.h>
 
 #include "Editor.h"
+#include "ProjectSelector.hpp"
 
+#include <SDL3/SDL.h>
+#include "Syngine/Core/Logger.h"
 #include "imgui/imgui_internal.h"
 
 #include <string>
@@ -65,29 +68,97 @@ int AppMain(int argc, char* argv[]) {
                                     .DrawBoundingBoxes = false };
     engine.SetDebugMode(debugModes);
 
-    SynEditor::BackgroundActivities::ShowStartupScreen();
-
-    SynEditor::BackgroundActivities::g_loadingText = "Loading default scene";
-    SynEditor::BackgroundActivities::RenderStartupScreen();
     EditorScene::MakeCamera();
-    DefaultScene defaultScene;
-    defaultScene.Load();
-
+    Renderer::SetActiveCamera(EditorScene::editorCamera);
     SynEditor::UI editorUi;
+    bool          editorReady = false;
+    const auto    cleanup     = [&]() {
+        if (editorReady) editorUi.Shutdown();
+        Syngine::Window::_SetRememberWindowSize(true);
+        Syngine::GameObjectRegistry::Clear();
+        ShaderManager::UnloadAllShaders();
+    };
+    SDL_Window* window      = Syngine::Window::_GetSDLWindow();
+    const auto  windowError = [&](const char* action) {
+        const std::string message = std::string(action) + ": " + SDL_GetError();
+        Syngine::Logger::Fatal(message);
+        return 1;
+    };
 
-    scl::path ProjectDirectory;
-#if BX_PLATFORM_OSX
-    ProjectDirectory = scl::path::execdir()
-                           .parentpath()
-                           .parentpath()
-                           .parentpath()
-                           .parentpath()
-                           .parentpath()
-                           .parentpath();
-#else
-    ProjectDirectory =
-        scl::path::execdir().parentpath().parentpath().parentpath();
-#endif
+    int editorWidth = 0, editorHeight = 0;
+    Syngine::Window::_GetConfiguredWindowSize(editorWidth, editorHeight);
+    Syngine::Window::_SetRememberWindowSize(false);
+
+    const bool editorFullscreen =
+        (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (editorFullscreen &&
+        (!SDL_SetWindowFullscreen(window, false) || !SDL_SyncWindow(window)))
+        return windowError("Could not switch to the project selection window");
+
+    const bool editorMaximized =
+        (SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0;
+    if (editorMaximized &&
+        (!SDL_RestoreWindow(window) || !SDL_SyncWindow(window)))
+        return windowError("Could not restore the project selection window");
+
+    if (!SDL_SetWindowSize(window, 800, 600) ||
+        !SDL_SetWindowPosition(
+            window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED) ||
+        !SDL_SyncWindow(window))
+        return windowError("Could not position the project selection window");
+
+    SynEditor::ProjectSelector projects;
+    if (!projects.Load()) {
+        Syngine::Logger::Fatal("Could not load project configuration.");
+        return 1;
+    }
+
+    engine.AddFrameCallback([&](int frameNum) {
+        if (editorReady)
+            editorUi.Draw(frameNum);
+        else
+            projects.Draw();
+    });
+
+    Syngine::Window::SetWindowVisible(true);
+    while (engine.IsRunning()) {
+        while (engine.IsRunning() && !projects.Ready()) {
+            engine.HandleEvents();
+            engine.Update();
+            engine.Render();
+        }
+
+        if (!engine.IsRunning()) {
+            cleanup();
+            return 0;
+        }
+
+        Syngine::Window::SetWindowVisible(false);
+        SynEditor::BackgroundActivities::g_loadingText =
+            projects.CreatingProject() ? "Creating project" : "Starting";
+        if (!SynEditor::BackgroundActivities::ShowStartupScreen()) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                     "Startup screen",
+                                     "Could not show the startup screen. "
+                                     "See the log for details.",
+                                     Syngine::Window::_GetSDLWindow());
+            cleanup();
+            return 1;
+        }
+
+        if (projects.CreatingProject()) {
+            SynEditor::BackgroundActivities::RenderStartupScreen();
+        }
+        break;
+    }
+
+    if (!engine.IsRunning()) {
+        cleanup();
+        return 0;
+    }
+
+    const auto selectedProject = *projects.Selected();
+    scl::path  ProjectDirectory(selectedProject.path.c_str());
 
     if (!skipCmake) {
         SynEditor::BackgroundActivities::g_loadingText =
@@ -95,14 +166,30 @@ int AppMain(int argc, char* argv[]) {
         SynEditor::BackgroundActivities::RenderStartupScreen();
         SynEditor::BackgroundActivities::RunCmake(ProjectDirectory.cstr());
         SynEditor::BackgroundActivities::g_cmakeProcess.Wait();
+        if (SynEditor::BackgroundActivities::g_cmakeProcess.GetExitCode() !=
+            0) {
+            Syngine::Logger::Error(
+                "Project asset import failed: " +
+                SynEditor::BackgroundActivities::g_cmakeProcess.Output());
+            SynEditor::BackgroundActivities::HideStartupScreen();
+            SDL_ShowSimpleMessageBox(
+                SDL_MESSAGEBOX_ERROR,
+                "Asset import",
+                "Project asset import failed. See the log for details.",
+                Syngine::Window::_GetSDLWindow());
+            cleanup();
+            return 1;
+        }
     }
 
     SynEditor::BackgroundActivities::g_loadingText = "Importing assets";
     SynEditor::BackgroundActivities::RenderStartupScreen();
     Syngine::Debug::GizmoOverlay::Preload(
         SynEditor::TransformGizmo::GetAllGizmoMeshNames());
-    editorUi.Setup("SyngineStudio", ProjectDirectory);
-    // space illegal in project name
+    editorUi.Setup(selectedProject.name,
+                   ProjectDirectory,
+                   projects,
+                   selectedProject.lastScene);
 
     SynEditor::BackgroundActivities::g_loadingText = "Configuring editor UI";
     SynEditor::BackgroundActivities::RenderStartupScreen();
@@ -187,12 +274,18 @@ int AppMain(int argc, char* argv[]) {
     InputAction::RegisterMouseMoveEvent(EditorScene::HandleMouseMovement);
     InputAction::RegisterScrollEvent(EditorScene::HandleMouseScroll);
 
-    Renderer::SetActiveCamera(EditorScene::editorCamera);
-
-    engine.AddFrameCallback(
-        [&editorUi](int frameNum) { editorUi.Draw(frameNum); });
+    editorReady = true;
 
     SynEditor::BackgroundActivities::HideStartupScreen();
+    if (((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0 &&
+         !SDL_RestoreWindow(window)) ||
+        !SDL_SetWindowSize(window, editorWidth, editorHeight) ||
+        !SDL_SetWindowPosition(window, 0, 24) ||
+        (editorMaximized && !SDL_MaximizeWindow(window)) ||
+        (editorFullscreen && !SDL_SetWindowFullscreen(window, true)) ||
+        !SDL_SyncWindow(window))
+        return windowError("Could not restore the editor window");
+    Syngine::Window::_SetRememberWindowSize(true);
     Syngine::Window::SetWindowVisible(true);
     Logger::Info("Starting event loop", true);
     while (engine.IsRunning()) {
@@ -209,8 +302,14 @@ int AppMain(int argc, char* argv[]) {
     // Cleanup - must happen before the engine (and bgfx) shut down, since
     // these hold bgfx handles that aren't tied to syngine's own resource
     // tracking.
-    editorUi.Shutdown();
-    Syngine::GameObjectRegistry::Clear();
-    ShaderManager::UnloadAllShaders();
-    return 0;
+    const bool savedCloseTime = projects.RecordProjectClose();
+    if (!savedCloseTime) {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_ERROR,
+            "Project configuration",
+            "Could not save the project close time. See the log for details.",
+            window);
+    }
+    cleanup();
+    return savedCloseTime ? 0 : 1;
 }
