@@ -11,7 +11,10 @@
 #include "Background.h"
 #include "Process.hpp"
 #include "AssetWindow.hpp"
+#include "SDL3/SDL_iostream.h"
 #include "SDL3/SDL_render.h"
+#include "SDL3_ttf/SDL_ttf.h"
+#include "Syngine/Utils/Serializer.h"
 
 #include <imgui/imgui.h>
 #include <stb_image.h>
@@ -28,10 +31,20 @@ Process     BackgroundActivities::g_cmakeProcess;
 bool        BackgroundActivities::g_showCmakePopup = false;
 std::string BackgroundActivities::g_loadingText    = "Starting";
 
-SDL_Window*   BackgroundActivities::g_startupWindow   = nullptr;
-SDL_Renderer* BackgroundActivities::g_startupRenderer = nullptr;
-SDL_Texture*  BackgroundActivities::g_startupTexture  = nullptr;
+SDL_Window*     BackgroundActivities::g_startupWindow   = nullptr;
+SDL_Renderer*   BackgroundActivities::g_startupRenderer = nullptr;
+SDL_Texture*    BackgroundActivities::g_startupTexture  = nullptr;
+TTF_TextEngine* BackgroundActivities::g_textEngine      = nullptr;
+TTF_Font*       BackgroundActivities::g_titleFont       = nullptr;
+TTF_Font*       BackgroundActivities::g_subtitleFont    = nullptr;
+TTF_Text*       BackgroundActivities::g_titleObj        = nullptr;
+TTF_Text*       BackgroundActivities::g_subtitleObj     = nullptr;
 
+namespace {
+std::vector<uint8_t> g_titleFontData;
+std::vector<uint8_t> g_subtitleFontData;
+bool                 g_ttfInitialized = false;
+} // namespace
 
 void BackgroundActivities::Update() {}
 
@@ -87,9 +100,9 @@ void BackgroundActivities::RunCmake(const std::string& sourceDir) {
     g_cmakeProcess.Start(command, sourceDir);
 }
 
-void BackgroundActivities::ShowStartupScreen() {
+bool BackgroundActivities::ShowStartupScreen() {
     if (g_startupWindow) {
-        return;
+        return true;
     }
     // Shows the "Syngine Studio" startup screen
     // Creates a borderless SDL window since this shows before the main window
@@ -99,7 +112,9 @@ void BackgroundActivities::ShowStartupScreen() {
     SDL_Window* startupWindow = SDL_CreateWindow(
         "Syngine Studio", windowWidth, windowHeight, SDL_WINDOW_BORDERLESS);
     if (!startupWindow) {
-        return;
+        Syngine::Logger::Error("Failed to create startup window: " +
+                               std::string(SDL_GetError()));
+        return false;
     }
     SDL_HideWindow(startupWindow);
     SDL_SetWindowPosition(
@@ -112,12 +127,73 @@ void BackgroundActivities::ShowStartupScreen() {
                               false,
                               "Failed to create SDL renderer: %s",
                               SDL_GetError());
-        return;
+        return false;
     }
 
+    // Own the window and renderer from here on so every failure path can
+    // tear everything down through HideStartupScreen.
     g_startupWindow   = startupWindow;
     g_startupRenderer = renderer;
     g_startupTexture  = nullptr;
+
+    if (!TTF_Init()) {
+        Syngine::Logger::Error("Failed to initialize SDL_ttf: " +
+                               std::string(SDL_GetError()));
+        HideStartupScreen();
+        return false;
+    }
+    g_ttfInitialized = true;
+    g_textEngine     = TTF_CreateRendererTextEngine(renderer);
+
+    scl::stream titleFontStream = Syngine::Serializer::_ReadFromBundle(
+        "fonts/fonts.spk", "AnalogueRed-85Black.ttf");
+    if (titleFontStream.size() == 0) {
+        Syngine::Logger::Error("Failed to load font from bundle");
+        HideStartupScreen();
+        return false;
+    }
+    // Fonts read from this buffer lazily, so it must outlive them.
+    const auto* fontBytes = static_cast<const uint8_t*>(titleFontStream.data());
+    g_titleFontData.assign(fontBytes, fontBytes + titleFontStream.size());
+
+    SDL_IOStream* titleio =
+        SDL_IOFromConstMem(g_titleFontData.data(), g_titleFontData.size());
+
+    g_titleFont = TTF_OpenFontIO(titleio, true, 40.0f);
+
+    scl::stream subtitleFontStream = Syngine::Serializer::_ReadFromBundle(
+        "fonts/fonts.spk", "LiberationSans-Regular.ttf");
+    if (subtitleFontStream.size() == 0) {
+        Syngine::Logger::Error("Failed to load font from bundle");
+        HideStartupScreen();
+        return false;
+    }
+    const auto* subtitleFontBytes =
+        static_cast<const uint8_t*>(subtitleFontStream.data());
+    g_subtitleFontData.assign(subtitleFontBytes,
+                              subtitleFontBytes + subtitleFontStream.size());
+
+    SDL_IOStream* subtitleio = SDL_IOFromConstMem(g_subtitleFontData.data(),
+                                                  g_subtitleFontData.size());
+
+    g_subtitleFont = TTF_OpenFontIO(subtitleio, true, 16.0f);
+
+    if (g_textEngine && g_titleFont && g_subtitleFont) {
+        g_titleObj =
+            TTF_CreateText(g_textEngine, g_titleFont, "Syngine Studio", 0);
+        g_subtitleObj = TTF_CreateText(
+            g_textEngine, g_subtitleFont, g_loadingText.c_str(), 0);
+    }
+
+    if (!g_titleObj || !g_subtitleObj) {
+        Syngine::Logger::Error("Failed to create text objects: " +
+                               std::string(SDL_GetError()));
+        HideStartupScreen();
+        return false;
+    }
+
+    TTF_SetTextColor(g_titleObj, 255, 255, 255, 255);
+    TTF_SetTextColor(g_subtitleObj, 255, 255, 255, 255);
 
     if (g_startupRenderer) {
         int            imgWidth = 0, imgHeight = 0, channels = 0;
@@ -154,7 +230,12 @@ void BackgroundActivities::ShowStartupScreen() {
         }
     }
 
-    SDL_ShowWindow(startupWindow);
+    if (!SDL_ShowWindow(startupWindow)) {
+        Syngine::Logger::Error("Failed to show startup window: " +
+                               std::string(SDL_GetError()));
+        HideStartupScreen();
+        return false;
+    }
     SDL_RaiseWindow(startupWindow);
 
     Syngine::Logger::Info("Created startup window and renderer");
@@ -163,10 +244,12 @@ void BackgroundActivities::ShowStartupScreen() {
         RenderStartupScreen();
         SDL_Delay(10);
     }
+    return true;
 }
 
 void BackgroundActivities::RenderStartupScreen() {
-    if (!g_startupWindow || !g_startupRenderer) {
+    if (!g_startupWindow || !g_startupRenderer || !g_titleObj ||
+        !g_subtitleObj) {
         return;
     }
     g_showCmakePopup = false;
@@ -192,29 +275,43 @@ void BackgroundActivities::RenderStartupScreen() {
             g_startupRenderer, g_startupTexture, nullptr, &dstRect);
     }
 
-    // Render text "Syngine Studio" on top
-    SDL_SetRenderDrawColor(g_startupRenderer, 255, 255, 255, 255);
-    const char* titleText = "Syngine Studio";
-    float       textScale = 5.0f;
-    SDL_SetRenderScale(g_startupRenderer, textScale, textScale);
+    // New render text
+    if (g_subtitleObj && g_subtitleFont) {
+        if (!TTF_SetTextString(g_subtitleObj, g_loadingText.c_str(), 0))
+            Syngine::Logger::Error("Failed to update startup text: " +
+                                   std::string(SDL_GetError()));
+    }
+    int titleW = 0, titleH = 0;
+    TTF_GetTextSize(g_titleObj, &titleW, &titleH);
+    float titleX = 10.0f;
+    float titleY = (float)windowHeight - (float)titleH - 60.0f;
 
-    float textLen = (float)std::strlen(titleText) * 8.0f;
-    float textX   = 2.0f; // Const
-    float textY   = ((float)windowHeight / textScale) - 25.0f;
-
-    SDL_RenderDebugText(g_startupRenderer, textX, textY, titleText);
-
-    SDL_SetRenderScale(g_startupRenderer, 1.0f, 1.0f);
-
-    SDL_RenderDebugText(g_startupRenderer,
-                        textX + 10.0f,
-                        textY * textScale + 50.0f,
-                        g_loadingText.c_str());
+    TTF_DrawRendererText(g_titleObj, titleX, titleY);
+    TTF_DrawRendererText(g_subtitleObj, titleX, titleY + (float)titleH + 10.0f);
 
     SDL_RenderPresent(g_startupRenderer);
 }
 
 void BackgroundActivities::HideStartupScreen() {
+    // Text objects must go before their engine, and the engine before the
+    // renderer it draws with.
+    if (g_titleObj) TTF_DestroyText(g_titleObj);
+    if (g_subtitleObj) TTF_DestroyText(g_subtitleObj);
+    g_titleObj = g_subtitleObj = nullptr;
+    if (g_textEngine) TTF_DestroyRendererTextEngine(g_textEngine);
+    g_textEngine = nullptr;
+    if (g_titleFont) TTF_CloseFont(g_titleFont);
+    if (g_subtitleFont) TTF_CloseFont(g_subtitleFont);
+    g_titleFont = g_subtitleFont = nullptr;
+    g_titleFontData.clear();
+    g_titleFontData.shrink_to_fit();
+    g_subtitleFontData.clear();
+    g_subtitleFontData.shrink_to_fit();
+    if (g_ttfInitialized) {
+        TTF_Quit();
+        g_ttfInitialized = false;
+    }
+
     if (g_startupTexture) {
         SDL_DestroyTexture(g_startupTexture);
         g_startupTexture = nullptr;

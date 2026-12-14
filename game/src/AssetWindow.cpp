@@ -46,6 +46,30 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
     m_projectRoot = projectPath;
     m_projectName = projectName;
 
+    std::string rootPath = projectPath.cstr();
+    while (rootPath.size() > 1 &&
+           (rootPath.back() == '/' || rootPath.back() == '\\'))
+        rootPath.pop_back();
+
+    const size_t      rootNameOffset = rootPath.find_last_of("/\\");
+    const std::string rootName       = rootPath.substr(
+        rootNameOffset == std::string::npos ? 0 : rootNameOffset + 1);
+
+    const auto toTreePath = [&](const scl::path& file) {
+        std::string relative = file.cstr();
+        std::string root     = rootPath;
+        std::replace(relative.begin(), relative.end(), '\\', '/');
+        std::replace(root.begin(), root.end(), '\\', '/');
+
+        if (relative.compare(0, root.size(), root) == 0)
+            relative.erase(0, root.size());
+
+        while (!relative.empty() && relative.front() == '/')
+            relative.erase(0, 1);
+
+        return scl::path((rootName + "/" + relative).c_str());
+    };
+
     // Building the tree is in four steps:
     // 1. Search the engine's directory for assets.
     // 2. Search the project's directory for assets.
@@ -70,6 +94,11 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
     }
 
     auto projectAssets = scl::path::glob(projectAssetsPath / "**/*");
+
+    // The project's game code folder is browsable too, but it is optional.
+    scl::path gamePath(projectPath / "game");
+    auto      gameFiles = gamePath.exists() ? scl::path::glob(gamePath / "**/*")
+                                            : std::vector<scl::path>{};
 
 #if 0
     // 3. Check the build VFS
@@ -109,6 +138,9 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
     }
     for (const auto& projectFile : projectAssets) {
         allFilesInBundles.push_back({ projectFile.cstr(), "", 0, 0 });
+    }
+    for (const auto& gameFile : gameFiles) {
+        allFilesInBundles.push_back({ gameFile.cstr(), "", 0, 0 });
     }
 #endif
 
@@ -179,8 +211,9 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
 
         const auto engineFile  = findOnDisk(engineAssets);
         const auto projectFile = findOnDisk(projectAssets);
+        const auto gameFile    = findOnDisk(gameFiles);
         if (engineFile == engineAssets.end() &&
-            projectFile == projectAssets.end()) {
+            projectFile == projectAssets.end() && gameFile == gameFiles.end()) {
             allMatch = false;
             Syngine::Logger::ToConsole("File %s not found on disk.",
                                        vfsFile.cstr());
@@ -194,12 +227,17 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
                                                           : AssetType::UNKNOWN;
             std::string stem =
                 vfsFileStr.substr(vfsFileStr.find_last_of("/\\") + 1);
-            scl::path diskFile =
-                projectFile != projectAssets.end() ? *projectFile : *engineFile;
+            const bool isGame   = projectFile != projectAssets.end() ||
+                                  gameFile != gameFiles.end();
+            scl::path  diskFile = projectFile != projectAssets.end()
+                                      ? *projectFile
+                                  : gameFile != gameFiles.end() ? *gameFile
+                                                                : *engineFile;
             const std::string absoluteDiskPath = diskFile.cstr();
 
-            // In diskFile elliminate anything before the projectName
-            diskFile = diskFile.substr(diskFile.ffi(projectName));
+            // Tree paths are rooted at the project folder's name, which is
+            // independent of the (renamable) project listing name.
+            diskFile = toTreePath(diskFile);
 
             bgfx::TextureHandle thumbnail = BGFX_INVALID_HANDLE;
             if (type == AssetType::TEXTURE) {
@@ -213,9 +251,7 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
             allAssets.push_back({
                 .id          = 0,
                 .type        = type,
-                .source      = projectFile != projectAssets.end()
-                                   ? AssetSource::GAME
-                                   : AssetSource::ENGINE,
+                .source      = isGame ? AssetSource::GAME : AssetSource::ENGINE,
                 .path        = { .diskPath         = diskFile.cstr(),
                                  .bundlePath       = bundle,
                                  .absoluteDiskPath = absoluteDiskPath,
@@ -228,20 +264,14 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
         }
     }
 
-    // 4. Build the tree from the vfs
-    for (const auto& asset : allAssets) {
-        // Build the tree from the asset path
-        scl::path                    path(asset.path.diskPath);
-        const std::vector<scl::path> parts = path.split();
-
+    // 4. Build the tree from the vfs. Project directories are added
+    // explicitly so empty ones (like a new project's assets folder) show up.
+    const auto ensureDirectory = [](const std::vector<scl::path>& parts,
+                                    size_t                        count) {
         AssetDirectory* current = g_rootDirectory.get();
-
-        // Walk every directory component except the filename
-        for (size_t index = 0; index + 1 < parts.size(); ++index) {
-            const auto&       part      = parts[index];
-            const std::string directory = part.cstr();
-
-            AssetDirectory* child = nullptr;
+        for (size_t index = 0; index < count; ++index) {
+            const std::string directory = parts[index].cstr();
+            AssetDirectory*   child     = nullptr;
 
             for (auto& existing : current->children) {
                 if (existing->name == directory) {
@@ -264,9 +294,44 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
                 child = newDirectory.get();
                 current->children.push_back(std::move(newDirectory));
             }
-
             current = child;
         }
+        return current;
+    };
+
+    // Glob only returns files, so walk the disk for directories. Top-level
+    // folders are always created so empty ones still show up.
+    const auto addDiskDirectories = [&](const char* folder) {
+        ensureDirectory(scl::path((rootName + "/" + folder).c_str()).split(),
+                        2);
+        std::error_code error;
+        const auto      root = std::filesystem::path(rootPath);
+        for (std::filesystem::recursive_directory_iterator
+                 it(root / folder, error),
+             end;
+             !error && it != end;
+             it.increment(error)) {
+            if (!it->is_directory(error)) continue;
+            const auto relative = it->path().lexically_relative(root);
+            const auto text     = relative.generic_u8string();
+            const auto parts = scl::path((rootName + "/" +
+                                          std::string(text.begin(), text.end()))
+                                             .c_str())
+                                   .split();
+            ensureDirectory(parts, parts.size());
+        }
+    };
+    addDiskDirectories("assets");
+    addDiskDirectories("game");
+
+    for (const auto& asset : allAssets) {
+        // Build the tree from the asset path
+        scl::path                    path(asset.path.diskPath);
+        const std::vector<scl::path> parts = path.split();
+
+        // Walk every directory component except the filename
+        AssetDirectory* current =
+            ensureDirectory(parts, parts.empty() ? 0 : parts.size() - 1);
 
         current->assets.push_back(std::move(asset));
     }
@@ -747,6 +812,7 @@ void AssetWindow::ToggleFavorite(const std::string& relativePath,
                                 .displayName  = displayName,
                                 .isDirectory  = isDirectory });
     }
+    if (g_onFavoritesChanged) g_onFavoritesChanged();
 }
 
 void AssetWindow::NavigateToFavorite(const FavoriteEntry& favorite) {

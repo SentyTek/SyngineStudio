@@ -16,6 +16,7 @@
 #include <miniscl.hpp>
 
 #include <memory>
+#include <functional>
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -123,6 +124,7 @@ class AssetWindow {
     static uint32_t                        g_shownAssetsTotalSizeDisk;
     static uint32_t                        g_shownAssetsTotalSizeVFS;
     static std::vector<FavoriteEntry>      g_favorites;
+    inline static std::function<void()>    g_onFavoritesChanged;
 
     // the currently selected (non-directory) asset, empty if none
     inline static AssetInfo* m_selectedAsset = nullptr;

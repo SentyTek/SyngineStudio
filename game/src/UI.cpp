@@ -11,6 +11,7 @@
 #include "IconManager.hpp"
 #include "SceneControls.h"
 #include "History.h"
+#include "ProjectSelector.hpp"
 
 #include <Syngine/Syngine.h>
 
@@ -27,10 +28,8 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <mutex>
 
-#define FCBT_TO_PTR(x) reinterpret_cast<void*>(static_cast<std::uintptr_t>(x))
-#define PTR_TO_FCBT(x)                                                         \
-    static_cast<UI::FileCallbackType>(reinterpret_cast<std::uintptr_t>(x))
 namespace SynEditor {
 
 bool                        UI::m_layoutBuilt    = false;
@@ -110,32 +109,161 @@ void FocusCurrentWindowOnRightClick() {
 }
 } // namespace
 
-void SDLCALL FileDialogCallback(void*              userdata,
-                                const char* const* filelist,
-                                int                filter) {
-    if (filelist == nullptr) {
-        Syngine::Logger::LogF(Syngine::LogLevel::ERR,
-                              false,
-                              "Open scene dialog was canceled or failed: %s",
-                              SDL_GetError());
-        return;
+struct UI::SceneDialogState {
+    std::mutex  mutex;
+    std::string path;
+    std::string error;
+    bool        save      = false;
+    bool        completed = false;
+    bool        pending   = false;
+};
+
+void UI::_NewScene() {
+    CancelGizmoEdit();
+    m_selectedObject = nullptr;
+    m_gizmoObject    = nullptr;
+    m_scene.reset();
+    Syngine::GameObjectRegistry::Clear();
+    Syngine::Renderer::SetActiveCamera(EditorScene::editorCamera);
+    History::Clear();
+    m_scene = std::make_unique<Syngine::SceneInstance>("Untitled");
+    m_scenePath.clear();
+    m_savedRevision = History::GetRevision();
+}
+
+void UI::_UpdateWindowTitle() {
+    SDL_Window* window = Syngine::Window::_GetSDLWindow();
+    if (!window) return;
+    if (m_baseTitle.empty()) m_baseTitle = SDL_GetWindowTitle(window);
+    const std::string sceneName =
+        m_scenePath.empty()
+            ? "Untitled"
+            : std::filesystem::path(m_scenePath).filename().string();
+    const bool  dirty = History::GetRevision() != m_savedRevision;
+    std::string title = m_baseTitle;
+    if (!g_projectName.empty()) title += " - " + g_projectName;
+    title += " - " + sceneName + (dirty ? " *" : "");
+    if (title == m_currentTitle) return;
+    m_currentTitle = title;
+    SDL_SetWindowTitle(window, title.c_str());
+}
+
+bool UI::_OpenScene(const std::string& path) {
+    auto data = Syngine::Serializer::Scene::LoadFromFile(path);
+    if (!data.isValid) {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_ERROR,
+            "Open scene",
+            "Could not load the scene. The current scene was not changed.",
+            Syngine::Window::_GetSDLWindow());
+        return false;
+    }
+    _NewScene();
+    m_scene     = std::make_unique<Syngine::SceneInstance>(data, "", path);
+    m_scenePath = path;
+    if (!m_projects->SetLastScene(path))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Project configuration",
+                                 "The last-opened scene could not be saved.",
+                                 Syngine::Window::_GetSDLWindow());
+    return true;
+}
+
+bool UI::_SaveScene(const std::string& path) {
+    std::vector<Syngine::UUID> roots;
+    for (const auto& [id, object] :
+         Syngine::GameObjectRegistry::GetAllGameObjects()) {
+        if (!object.GetParent() &&
+            !Syngine::GameObjectRegistry::IsRemovalPending(id))
+            roots.push_back(id);
+    }
+    m_scene->SetGameObjects(std::move(roots));
+    if (!Syngine::Serializer::Scene::SaveToFile(path, *m_scene)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Save scene",
+                                 "Could not save the scene.",
+                                 Syngine::Window::_GetSDLWindow());
+        return false;
+    }
+    m_scenePath     = path;
+    m_savedRevision = History::GetRevision();
+    if (!m_projects->SetLastScene(path))
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Project configuration",
+                                 "The last-opened scene could not be saved.",
+                                 Syngine::Window::_GetSDLWindow());
+    return true;
+}
+
+void UI::_ShowSceneDialog(bool save) {
+    {
+        std::lock_guard lock(m_sceneDialog->mutex);
+        if (m_sceneDialog->pending) return;
+        m_sceneDialog->pending = true;
+        m_sceneDialog->save    = save;
     }
 
-    if (!filelist[0]) {
-        Syngine::Logger::Info("File dialog was cancelled", true);
-        return;
+    auto* holder = new std::shared_ptr<SceneDialogState>(m_sceneDialog);
+    static const SDL_DialogFileFilter filters[] = { { "Scene XML", "xml" } };
+    auto callback = [](void* userdata, const char* const* files, int) {
+        std::unique_ptr<std::shared_ptr<SceneDialogState>> holder(
+            static_cast<std::shared_ptr<SceneDialogState>*>(userdata));
+        auto            state = *holder;
+        std::lock_guard lock(state->mutex);
+        if (!files) {
+            state->error = SDL_GetError();
+            if (state->error.empty()) state->error = "The scene dialog failed.";
+        } else if (files[0])
+            state->path = files[0];
+        state->completed = true;
+    };
+
+    if (save) {
+        SDL_ShowSaveFileDialog(callback,
+                               holder,
+                               Syngine::Window::_GetSDLWindow(),
+                               filters,
+                               1,
+                               g_projectDirectory.cstr());
+    } else {
+        SDL_ShowOpenFileDialog(callback,
+                               holder,
+                               Syngine::Window::_GetSDLWindow(),
+                               filters,
+                               1,
+                               g_projectDirectory.cstr(),
+                               false);
+    }
+}
+
+void UI::_ProcessSceneDialog() {
+    std::string path, error;
+    bool        save = false;
+    {
+        std::lock_guard lock(m_sceneDialog->mutex);
+        if (!m_sceneDialog->completed) return;
+        m_sceneDialog->completed = false;
+        m_sceneDialog->pending   = false;
+        path                     = std::move(m_sceneDialog->path);
+        error                    = std::move(m_sceneDialog->error);
+        m_sceneDialog->path.clear();
+        m_sceneDialog->error.clear();
+        save = m_sceneDialog->save;
     }
 
-    UI::FileCallbackType type = PTR_TO_FCBT(userdata);
-
-    Syngine::Logger::Info("File dialog callback type: " +
-                              std::to_string(static_cast<int>(type)),
-                          true);
-
-    for (const char* const* file = filelist; *file != nullptr; ++file) {
-        Syngine::Logger::LogF(
-            Syngine::LogLevel::INFO, false, "Selected scene: %s", *file);
-        // Load the selected scene here.
+    if (!error.empty()) {
+        Syngine::Logger::Error("Scene dialog failed: " + error);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Scene dialog",
+                                 error.c_str(),
+                                 Syngine::Window::_GetSDLWindow());
+    } else if (!path.empty()) {
+        if (save) {
+            _SaveScene(path);
+        } else {
+            m_pendingScene       = path;
+            m_confirmSceneChange = true;
+        }
     }
 }
 
@@ -154,6 +282,7 @@ Syngine::GameObject& UI::_AddGameObject(int type, int shape) {
                 "meshes/meshes.spk", "sphere.glb", false);
         }
     }
+
     if (type > 2) {
         Syngine::RigidbodyParameters params;
         if (shape == 0) {
@@ -178,10 +307,12 @@ bool UI::_ContainsInsensitive(const std::string& text, const char* searchText) {
     if (!searchText || !searchText[0]) {
         return true;
     }
+
     const std::string query(searchText);
     if (query.size() > text.size()) {
         return false;
     }
+
     return std::search(
                text.begin(),
                text.end(),
@@ -234,9 +365,9 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
     bool              open     = ImGui::TreeNodeEx(nodeId.c_str(), nodeFlags);
     const ImVec2      nodeMin  = ImGui::GetItemRectMin();
     const ImVec2      nodeSize = ImGui::GetItemRectSize();
-    const float       iconSize = 16.0f;
+    const float       iconSize = 20.0f;
     const float       contentX = nodeMin.x + ImGui::GetTreeNodeToLabelSpacing();
-    const float       iconY    = nodeMin.y + (nodeSize.y - iconSize) * 0.5f;
+    const float       iconY = nodeMin.y + (nodeSize.y - iconSize) * 0.5f + 1.0f;
     ImGui::GetWindowDrawList()->AddImage(
         IconManager::GetIconImGui("assets/gameobject"),
         ImVec2(contentX, iconY),
@@ -352,14 +483,55 @@ void UI::_RegisterInspectorWidgets() {
         InspectorWidgets::DrawPlayerComponentWidget);
 }
 
-void UI::Setup(std::string projectName, scl::path projectDirectory) {
+void UI::Setup(std::string        projectName,
+               scl::path          projectDirectory,
+               ProjectSelector&   projects,
+               const std::string& lastScene) {
     g_projectName      = projectName;
     g_projectDirectory = projectDirectory;
+    m_projects         = &projects;
+    AssetWindow::g_favorites.clear();
+    if (const ProjectEntry* project = projects.Selected()) {
+        for (const auto& favorite : project->favorites)
+            AssetWindow::g_favorites.push_back(
+                { favorite.path, favorite.name, favorite.directory });
+    }
+
+    AssetWindow::g_onFavoritesChanged = [this] {
+        std::vector<ProjectFavorite> favorites;
+        for (const auto& favorite : AssetWindow::g_favorites)
+            favorites.push_back({ favorite.relativePath,
+                                  favorite.displayName,
+                                  favorite.isDirectory });
+        if (!m_projects->SetFavorites(std::move(favorites)))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                     "Project configuration",
+                                     "The favorites could not be saved.",
+                                     Syngine::Window::_GetSDLWindow());
+    };
+
+    m_sceneDialog = std::make_shared<SceneDialogState>();
+    m_scene       = std::make_unique<Syngine::SceneInstance>("Untitled");
+    if (!lastScene.empty()) _OpenScene(lastScene);
 
     _RegisterInspectorWidgets();
     Syngine::Logger::RegisterCallback(_LogMsgCb);
     IconManager::LoadIcons();
     AssetWindow::BuildFileTree(g_projectDirectory, g_projectName);
+
+    scl::stream fontData = Syngine::Serializer::_ReadFromBundle(
+        "fonts/fonts.spk", "LiberationSans-Regular.ttf");
+    m_font = nullptr;
+    if (fontData.size() > 0) {
+        void* fontCopy = IM_ALLOC(fontData.size());
+        if (fontCopy) {
+            std::memcpy(fontCopy, fontData.data(), fontData.size());
+            m_font = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
+                fontCopy,
+                static_cast<int>(fontData.size()),
+                SYNSTUDIO_FONT_SIZE);
+        }
+    }
 
     if (!bgfx::isValid(m_logoTexture)) {
         m_logoTexture = Syngine::UI::Debug::ImGui_ImplBgfx::LoadTex(
@@ -427,12 +599,18 @@ void UI::_DuplicateSelectedObject() {
 }
 
 void UI::Shutdown() {
+    AssetWindow::g_onFavoritesChanged = nullptr;
+    m_scene.reset();
     if (bgfx::isValid(m_logoTexture)) {
         bgfx::destroy(m_logoTexture);
         m_logoTexture = BGFX_INVALID_HANDLE;
     }
     AssetWindow::Shutdown();
     IconManager::UnloadIcons();
+    if (m_font) {
+        ImGui::GetIO().Fonts->Clear();
+        m_font = nullptr;
+    }
 }
 
 void UI::CancelGizmoEdit() {
@@ -447,6 +625,38 @@ void UI::CancelGizmoEdit() {
 }
 
 void UI::Draw(int frameNum) {
+    ImGui::PushFont(m_font);
+    _ProcessSceneDialog();
+    _UpdateWindowTitle();
+    if (m_confirmSceneChange) {
+        ImGui::OpenPopup("Discard scene changes?");
+        m_confirmSceneChange = false;
+    }
+
+    if (ImGui::BeginPopupModal("Discard scene changes?",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Unsaved scene changes will be lost.");
+        if (ImGui::Button("Discard")) {
+            if (m_pendingScene.empty()) {
+                _NewScene();
+                if (!m_projects->SetLastScene(""))
+                    SDL_ShowSimpleMessageBox(
+                        SDL_MESSAGEBOX_ERROR,
+                        "Project configuration",
+                        "The last-opened scene could not be cleared.",
+                        Syngine::Window::_GetSDLWindow());
+            } else {
+                _OpenScene(m_pendingScene);
+            }
+            m_pendingScene.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
     const auto& objects = Syngine::GameObjectRegistry::GetAllGameObjects();
     const auto  exists  = [&objects](const Syngine::GameObject* object) {
         return std::any_of(
@@ -454,8 +664,10 @@ void UI::Draw(int frameNum) {
                 return &entry.second == object;
             });
     };
-    if (m_selectedObject && !exists(m_selectedObject))
+    if (m_selectedObject && !exists(m_selectedObject)) {
         m_selectedObject = nullptr;
+    }
+
     if (m_gizmoObject && !exists(m_gizmoObject)) {
         m_gizmo.Cancel(nullptr);
         m_gizmoObject = nullptr;
@@ -477,8 +689,21 @@ void UI::Draw(int frameNum) {
                             ImGuiPopupFlags_AnyPopupId |
                                 ImGuiPopupFlags_AnyPopupLevel);
     if (shortcutsEnabled) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Delete) && m_selectedObject)
+        if (io.KeyMods == ImGuiMod_Ctrl && ImGui::IsKeyPressed(ImGuiKey_O)) {
+            _ShowSceneDialog(false);
+        }
+
+        if (io.KeyMods == ImGuiMod_Ctrl && ImGui::IsKeyPressed(ImGuiKey_S)) {
+            if (m_scenePath.empty())
+                _ShowSceneDialog(true);
+            else
+                _SaveScene(m_scenePath);
+        }
+
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete) && m_selectedObject) {
             _DeleteGameObject(m_selectedObject);
+        }
+
         if (io.KeyMods == ImGuiMod_Shift) {
             if (ImGui::IsKeyPressed(ImGuiKey_1))
                 ImGui::SetWindowFocus("Hierarchy");
@@ -494,6 +719,8 @@ void UI::Draw(int frameNum) {
 
     Syngine::DebugModes debug = Syngine::Core::GetDebugMode();
     debug.WireframeObjects.clear();
+
+    // Highlight the selected object and its children with wireframe debug mode.
     if (m_selectedObject) {
         const auto addObjectAndChildren =
             [&debug](auto&& self, Syngine::GameObject* object) -> void {
@@ -513,6 +740,7 @@ void UI::Draw(int frameNum) {
     }
 
     m_selectedAsset = AssetWindow::m_selectedAsset;
+    ImGui::PopFont();
 }
 
 void UI::BuildDefaultLayout(ImGuiID dockSpace) {
@@ -604,33 +832,19 @@ void UI::DrawMainMenuBar() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Scene")) {
-                // New Scene
+                m_pendingScene.clear();
+                m_confirmSceneChange = true;
             }
             if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) {
-                // Open Scene
-                const SDL_DialogFileFilter filters[] = { { "Scene Files",
-                                                           "scene" } };
-                SDL_ShowOpenFileDialog(
-                    FileDialogCallback,
-                    FCBT_TO_PTR(UI::FileCallbackType::OpenScene),
-                    Syngine::Window::_GetSDLWindow(),
-                    filters,
-                    SDL_arraysize(filters),
-                    nullptr,
-                    false);
+                _ShowSceneDialog(false);
             }
             if (ImGui::MenuItem("Save Scene...", "Ctrl+S")) {
-                // Save Scene
-                const SDL_DialogFileFilter filters[] = { { "Scene Files",
-                                                           "scene" } };
-                SDL_ShowSaveFileDialog(
-                    FileDialogCallback,
-                    FCBT_TO_PTR(UI::FileCallbackType::SaveScene),
-                    Syngine::Window::_GetSDLWindow(),
-                    filters,
-                    SDL_arraysize(filters),
-                    nullptr);
+                if (m_scenePath.empty())
+                    _ShowSceneDialog(true);
+                else
+                    _SaveScene(m_scenePath);
             }
+            if (ImGui::MenuItem("Save Scene As...")) _ShowSceneDialog(true);
             ImGui::Separator();
             if (ImGui::MenuItem("Exit")) {
                 // Exit application
@@ -736,7 +950,7 @@ void UI::DrawScene() {
 
     // Scene controls buttons
     {
-        ImVec2       s            = ImVec2(16, 16);
+        ImVec2       s            = ImVec2(19, 19);
         ImTextureRef toolGrabIcon = ImTextureRef(
             IconManager::GetIconImGui(std::string("buttons/tools/select")));
         bool pushed = false;
@@ -1107,10 +1321,8 @@ void UI::DrawHierarchy() {
                                 ImGuiPopupFlags_AnyPopupLevel) &&
         io.KeyMods == ImGuiMod_Ctrl &&
         ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-        if (ImGui::IsKeyPressed(ImGuiKey_A, false))
-            _AddGameObject(0, -1);
-        if (ImGui::IsKeyPressed(ImGuiKey_D))
-            _DuplicateSelectedObject();
+        if (ImGui::IsKeyPressed(ImGuiKey_A, false)) _AddGameObject(0, -1);
+        if (ImGui::IsKeyPressed(ImGuiKey_D)) _DuplicateSelectedObject();
     }
 
     ImGui::End();
@@ -1339,10 +1551,16 @@ void UI::DrawAssets() {
     ImGui::Text("Sources");
     ImGui::Separator();
 
-    if (ImGui::Button("Project", ImVec2(-1, 0))) {
+    if (ImGui::Button("Assets", ImVec2(-1, 0))) {
         const AssetDirectory* projectDirectory =
             AssetWindow::SearchForDirectory("assets");
         AssetWindow::SetCurrentShownDirectory(projectDirectory);
+    }
+
+    if (ImGui::Button("Game", ImVec2(-1, 0))) {
+        const AssetDirectory* gameDirectory =
+            AssetWindow::SearchForDirectory("game");
+        AssetWindow::SetCurrentShownDirectory(gameDirectory);
     }
 
     if (ImGui::Button("Engine", ImVec2(-1, 0))) {

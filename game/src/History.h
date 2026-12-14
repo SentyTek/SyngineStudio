@@ -61,8 +61,12 @@ class History {
 
     static bool _Apply(HistoryAction& action, bool undo);
     static bool _Prepare(HistoryAction& action);
+    static uint64_t m_Revision;
 
   public:
+    // Changes whenever the scene is edited, undone or redone. The history is
+    // capped, so its size can't be used to detect unsaved changes.
+    static uint64_t GetRevision() { return m_Revision; }
     static void Undo();
     static void Redo();
     static bool AddAction(const HistoryAction& action);

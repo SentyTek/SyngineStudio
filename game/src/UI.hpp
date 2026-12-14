@@ -21,18 +21,38 @@
 
 namespace SynEditor {
 
+class ProjectSelector;
 enum class Tool { Select, Move, Rotate, Scale };
 class UI {
     ImGuiWindowFlags m_wFlags =
         ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse;
     static bool m_layoutBuilt;
 
-    bgfx::TextureHandle  m_logoTexture    = BGFX_INVALID_HANDLE;
-    Syngine::GameObject* m_selectedObject = nullptr;
-    Syngine::GameObject* m_gizmoObject    = nullptr;
-    TransformGizmo       m_gizmo;
+    bgfx::TextureHandle           m_logoTexture    = BGFX_INVALID_HANDLE;
+    Syngine::GameObject*          m_selectedObject = nullptr;
+    Syngine::GameObject*          m_gizmoObject    = nullptr;
+    TransformGizmo                m_gizmo;
     Syngine::Serializer::DataNode m_gizmoStart;
-    AssetInfo*           m_selectedAsset  = nullptr;
+    AssetInfo*                    m_selectedAsset = nullptr;
+    struct SceneDialogState;
+    std::shared_ptr<SceneDialogState>       m_sceneDialog;
+    std::unique_ptr<Syngine::SceneInstance> m_scene;
+    ProjectSelector*                        m_projects = nullptr;
+    std::string                             m_scenePath;
+    std::string                             m_pendingScene;
+    bool                                    m_confirmSceneChange = false;
+    uint64_t                                m_savedRevision      = 0;
+    std::string                             m_baseTitle;
+    std::string                             m_currentTitle;
+    ImFont*                                 m_font;
+    constexpr static float                  SYNSTUDIO_FONT_SIZE = 16.0f;
+
+    void _UpdateWindowTitle();
+    bool _OpenScene(const std::string& path);
+    bool _SaveScene(const std::string& path);
+    void _NewScene();
+    void _ShowSceneDialog(bool save);
+    void _ProcessSceneDialog();
 
     bool _DrawHierarchyNode(Syngine::GameObject* object,
                             const char*          searchText);
@@ -41,8 +61,8 @@ class UI {
     bool _ContainsInsensitive(const std::string& text, const char* searchText);
     void _RegisterInspectorWidgets();
     Syngine::GameObject& _AddGameObject(int type, int shape);
-    void _DeleteGameObject(Syngine::GameObject* object);
-    void _DuplicateSelectedObject();
+    void                 _DeleteGameObject(Syngine::GameObject* object);
+    void                 _DuplicateSelectedObject();
 
     struct LogMessage {
         std::string message;
@@ -106,7 +126,10 @@ class UI {
     std::string g_projectName;
     scl::path   g_projectDirectory;
 
-    void Setup(std::string projectName, scl::path projectDirectory);
+    void Setup(std::string        projectName,
+               scl::path          projectDirectory,
+               ProjectSelector&   projects,
+               const std::string& lastScene);
     void Shutdown();
     void Draw(int frameNum);
 
@@ -123,8 +146,6 @@ class UI {
     void CancelGizmoEdit();
 
     static bool ConfigFileExists;
-
-    enum class FileCallbackType { OpenScene, SaveScene };
 };
 
 } // namespace SynEditor

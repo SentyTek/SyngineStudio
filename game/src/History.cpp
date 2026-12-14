@@ -27,6 +27,7 @@ using namespace Syngine;
 
 std::vector<HistoryAction> History::m_Actions;
 std::vector<HistoryAction> History::m_RedoActions;
+uint64_t                   History::m_Revision = 0;
 
 namespace {
 GameObject* FindObject(const Syngine::UUID& id) {
@@ -425,6 +426,7 @@ void History::Undo() {
     if (!_Apply(action, true)) return;
     m_RedoActions.push_back(std::move(action));
     m_Actions.pop_back();
+    ++m_Revision;
 }
 
 void History::Redo() {
@@ -433,6 +435,7 @@ void History::Redo() {
     if (!_Apply(action, false)) return;
     m_Actions.push_back(std::move(action));
     m_RedoActions.pop_back();
+    ++m_Revision;
 }
 
 bool History::_Prepare(HistoryAction& action) {
@@ -486,6 +489,7 @@ bool History::AddAction(const HistoryAction& action) {
     if (!_Prepare(saved)) return false;
     m_Actions.push_back(std::move(saved));
     m_RedoActions.clear();
+    ++m_Revision;
     if (m_Actions.size() > SYNINT_MAX_HISTORY)
         m_Actions.erase(m_Actions.begin());
     return true;
@@ -543,6 +547,7 @@ bool History::EqualState(const Serializer::DataNode& a,
 void History::Clear() {
     m_Actions.clear();
     m_RedoActions.clear();
+    ++m_Revision;
 }
 
 } // namespace SynEditor

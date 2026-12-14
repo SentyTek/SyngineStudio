@@ -80,29 +80,33 @@ class InspectorRegistry {
                                       Syngine::Serializer::DataNode>>
                     otherCameras;
                 if (typeID == Syngine::SYN_COMPONENT_CAMERA) {
-                    for (auto* other :
-                         Syngine::GameObjectRegistry::GetGameObjectsWithComponent(
-                             typeID)) {
+                    for (auto* other : Syngine::GameObjectRegistry::
+                             GetGameObjectsWithComponent(typeID)) {
                         if (other != &object)
                             otherCameras.emplace_back(
-                                other, History::CaptureComponent(
-                                           *other->GetComponent(typeID)));
+                                other,
+                                History::CaptureComponent(
+                                    *other->GetComponent(typeID)));
                     }
                 }
                 func(&object);
                 if (!Syngine::GameObjectRegistry::IsComponentRemovalPending(
                         &object, typeID)) {
                     std::vector<HistoryAction> changes;
-                    if (!History::EqualState(before,
-                                             History::CaptureComponent(*component)))
+                    if (!History::EqualState(
+                            before, History::CaptureComponent(*component)))
                         changes.push_back({ HistoryActionType::UpdateComponent,
-                                            object.GetID(), before });
+                                            object.GetID(),
+                                            before });
                     for (const auto& [other, state] : otherCameras) {
                         if (!History::EqualState(
-                                state, History::CaptureComponent(
-                                           *other->GetComponent(typeID))))
-                            changes.push_back({ HistoryActionType::UpdateComponent,
-                                                other->GetID(), state });
+                                state,
+                                History::CaptureComponent(
+                                    *other->GetComponent(typeID))))
+                            changes.push_back(
+                                { HistoryActionType::UpdateComponent,
+                                  other->GetID(),
+                                  state });
                     }
                     if (!changes.empty()) {
                         const ImGuiID active = ImGui::GetActiveID();
@@ -128,11 +132,12 @@ class InspectorWidgets {
     inline static bool                 s_rotEditing       = false;
     inline static Syngine::Vector3     s_rotCacheDegs;
 
-    inline static void RemoveComponent(Syngine::GameObject& object,
+    inline static void RemoveComponent(Syngine::GameObject&     object,
                                        Syngine::ComponentTypeID type) {
         auto* component = object.GetComponent(type);
         if (!component) return;
-        History::AddAction({ HistoryActionType::RemoveComponent, object.GetID(),
+        History::AddAction({ HistoryActionType::RemoveComponent,
+                             object.GetID(),
                              History::CaptureComponent(*component) });
         object.RemoveComponent(type);
     }
@@ -181,7 +186,7 @@ class InspectorWidgets {
             IconManager::GetIconImGui(std::string("component/") + lower));
         draw->AddImage(icon,
                        ImVec2(start.x + 27, start.y + 2),
-                       ImVec2(start.x + 45, start.y + 18));
+                       ImVec2(start.x + 45, start.y + 20));
 
         ImGui::SameLine();
 
@@ -246,7 +251,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Transform",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/transformcomponent_doc.md",
+            "docs/api/transformcomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_TRANSFORM);
@@ -336,11 +341,11 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Directional Light",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/directionallightcomponent_doc.md",
+            "docs/api/directionallightcomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object,
-                    Syngine::SYN_COMPONENT_LIGHT_DIRECTIONAL);
+                                Syngine::SYN_COMPONENT_LIGHT_DIRECTIONAL);
                 return;
             },
             &enabled);
@@ -390,7 +395,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Mesh",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/meshcomponent_doc.md",
+            "docs/api/meshcomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_MESH);
@@ -444,7 +449,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Rigidbody",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/rigidbodycomponent_doc.md",
+            "docs/api/rigidbodycomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_RIGIDBODY);
@@ -806,8 +811,9 @@ class InspectorWidgets {
                     drawShapeWidget(part.shape, i);
 
                     float* pos = part.position.data();
-                    auto partRotation = Syngine::Vector3(
-                        part.rotation.toEulerAngles()).toDegs();
+                    auto   partRotation =
+                        Syngine::Vector3(part.rotation.toEulerAngles())
+                            .toDegs();
                     float* rot = partRotation.data();
                     if (ImGui::DragFloat3(
                             "Position", pos, 0.1f, -1000.0f, 1000.0f)) {
@@ -858,7 +864,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Zone",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/zonecomponent_doc.md",
+            "docs/api/zonecomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_ZONE);
@@ -878,12 +884,12 @@ class InspectorWidgets {
 
         ImGui::Indent();
 
-        auto               position = zoneComp->GetPosition();
+        auto               position   = zoneComp->GetPosition();
         auto               dimensions = zoneComp->GetSize();
-        float*             pos     = position.data();
-        float*             size    = dimensions.data();
-        bool               oneShot = zoneComp->IsOneShot();
-        Syngine::ZoneShape shape   = zoneComp->GetShape();
+        float*             pos        = position.data();
+        float*             size       = dimensions.data();
+        bool               oneShot    = zoneComp->IsOneShot();
+        Syngine::ZoneShape shape      = zoneComp->GetShape();
 
         const char* shapeItems[] = { "Box", "Sphere" };
         int         shapeIndex   = static_cast<int>(shape);
@@ -922,7 +928,9 @@ class InspectorWidgets {
                 std::vector<char> buffer(
                     std::max<size_t>(128, tags[i].size() + 128), '\0');
                 std::copy(tags[i].begin(), tags[i].end(), buffer.begin());
-                if (ImGui::InputText("##tag", buffer.data(), buffer.size(),
+                if (ImGui::InputText("##tag",
+                                     buffer.data(),
+                                     buffer.size(),
                                      ImGuiInputTextFlags_NoUndoRedo)) {
                     tags[i] = buffer.data();
                     zoneComp->SetTags(tags);
@@ -961,7 +969,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Camera",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/cameracomponent_doc.md",
+            "docs/api/cameracomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_CAMERA);
@@ -976,8 +984,8 @@ class InspectorWidgets {
 
         ImGui::Indent();
 
-        auto position          = cameraComp->GetPosition();
-        auto cameraAngles      = cameraComp->GetAngles();
+        auto   position        = cameraComp->GetPosition();
+        auto   cameraAngles    = cameraComp->GetAngles();
         float* pos             = position.data();
         float* angles          = cameraAngles.data();
         float  fov             = cameraComp->GetFOV();
@@ -1041,7 +1049,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Billboard",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/billboardcomponent_doc.md",
+            "docs/api/billboardcomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_BILLBOARD);
@@ -1056,9 +1064,9 @@ class InspectorWidgets {
 
         ImGui::Indent();
 
-        Syngine::BillboardMode mode = billboardComp->GetMode();
-        auto                   rotation = billboardComp->GetRot().toDegs();
-        float*                 rot  = rotation.data();
+        Syngine::BillboardMode mode        = billboardComp->GetMode();
+        auto                   rotation    = billboardComp->GetRot().toDegs();
+        float*                 rot         = rotation.data();
         std::string            bundlePath  = billboardComp->GetBundlePath();
         std::string            texturePath = billboardComp->GetTexturePath();
 
@@ -1110,7 +1118,7 @@ class InspectorWidgets {
         bool open    = InspectorCategory(
             "Player Controller",
             "https://github.com/SentyTek/Syngine/blob/main/"
-               "docs/api/playercomponent_doc.md",
+            "docs/api/playercomponent_doc.md",
             resetFunc,
             [&object]() {
                 RemoveComponent(*object, Syngine::SYN_COMPONENT_PLAYER);
