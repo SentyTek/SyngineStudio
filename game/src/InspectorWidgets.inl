@@ -224,6 +224,17 @@ class InspectorWidgets {
     }
 
   public:
+    inline static std::function<void(
+        Syngine::GameObject&, uint8_t, Syngine::MaterialInstance&)>
+        drawMeshMaterial;
+    inline static std::function<void(Syngine::MeshComponent&)>
+        drawMeshModelSelector;
+    inline static std::function<void(Syngine::BillboardComponent&)>
+        drawBillboardTextureSelector;
+    inline static std::function<std::string(const Syngine::GameObject&,
+                                            uint8_t)>
+        meshMaterialName;
+
     inline static void DrawTransformWidget(Syngine::GameObject* object) {
         if (!object) return;
         auto tcomp = object->GetComponent<Syngine::TransformComponent>();
@@ -418,6 +429,7 @@ class InspectorWidgets {
 
         ImGui::Text("Bundle Path: %s", bundlePath.c_str());
         ImGui::Text("Model Path: %s", modelPath.c_str());
+        if (drawMeshModelSelector) drawMeshModelSelector(*meshComp);
         if (ImGui::Checkbox("Load Textures", &loadTextures)) {
             meshComp->SetLoadTextures(loadTextures);
         }
@@ -427,6 +439,35 @@ class InspectorWidgets {
         }
         if (ImGui::Checkbox("Cast Shadows", &castShadows)) {
             meshComp->castShadows = castShadows;
+        }
+
+        const uint8_t submeshCount = meshComp->GetSubmeshCount();
+        if (!submeshCount) {
+            ImGui::TextUnformatted("Materials: mesh not loaded.");
+        }
+        for (unsigned int i = 0; i < submeshCount; ++i) {
+            const auto  index    = static_cast<uint8_t>(i);
+            auto*       instance = meshComp->GetMaterialInstance(index);
+            const auto* material = instance ? instance->GetMaterial() : nullptr;
+            ImGui::PushID(static_cast<int>(i));
+            const std::string name =
+                meshMaterialName ? meshMaterialName(*object, index) : "";
+            ImGui::Text("Submesh %u material: %s",
+                        i,
+                        !name.empty() ? name.c_str()
+                        : material    ? material->name.c_str()
+                                      : "Unavailable");
+            if (material) {
+                const ImGuiID editorID = ImGui::GetID("MaterialEditorOpen");
+                bool show = ImGui::GetStateStorage()->GetBool(editorID, false);
+                if (ImGui::Button(show ? "Hide Material" : "Show Material")) {
+                    show = !show;
+                    ImGui::GetStateStorage()->SetBool(editorID, show);
+                }
+                if (show && drawMeshMaterial)
+                    drawMeshMaterial(*object, index, *instance);
+            }
+            ImGui::PopID();
         }
 
         ImGui::Unindent();
@@ -1075,6 +1116,8 @@ class InspectorWidgets {
 
         ImGui::Text("Bundle Path: %s", bundlePath.c_str());
         ImGui::Text("Texture Path: %s", texturePath.c_str());
+        if (drawBillboardTextureSelector)
+            drawBillboardTextureSelector(*billboardComp);
 
         if (ImGui::BeginCombo("Mode", BILLBOARD_MODE_TO_STRING(mode))) {
             if (ImGui::Selectable("Fixed",
@@ -1097,6 +1140,7 @@ class InspectorWidgets {
             Syngine::Math::Vector3 newRot(rot[0], rot[1], rot[2]);
             billboardComp->SetRot(newRot.toRads());
         }
+        ImGui::DragFloat("Size", &billboardComp->size, 0.1f, 0.0f, 100.0f);
 
         ImGui::Checkbox("Receive Shadows", &receiveShadows);
         ImGui::Checkbox("Receive Sun Light", &receiveSun);

@@ -12,7 +12,6 @@
 #include "ProjectSelector.hpp"
 
 #include <SDL3/SDL.h>
-#include "Syngine/Core/Logger.h"
 #include "imgui/imgui_internal.h"
 
 #include <string>
@@ -120,6 +119,7 @@ int AppMain(int argc, char* argv[]) {
             projects.Draw();
     });
 
+    // Show project selection/creation window
     Syngine::Window::SetWindowVisible(true);
     while (engine.IsRunning()) {
         while (engine.IsRunning() && !projects.Ready()) {
@@ -128,6 +128,7 @@ int AppMain(int argc, char* argv[]) {
             engine.Render();
         }
 
+        // After creating/selecting a project
         if (!engine.IsRunning()) {
             cleanup();
             return 0;
@@ -148,6 +149,7 @@ int AppMain(int argc, char* argv[]) {
 
         if (projects.CreatingProject()) {
             SynEditor::BackgroundActivities::RenderStartupScreen();
+            projects.FinishProjectCreation();
         }
         break;
     }
@@ -160,17 +162,18 @@ int AppMain(int argc, char* argv[]) {
     const auto selectedProject = *projects.Selected();
     scl::path  ProjectDirectory(selectedProject.path.c_str());
 
+    // Build and import assets if CMake is not skipped
     if (!skipCmake) {
         SynEditor::BackgroundActivities::g_loadingText =
             "Updating asset library";
         SynEditor::BackgroundActivities::RenderStartupScreen();
-        SynEditor::BackgroundActivities::RunCmake(ProjectDirectory.cstr());
-        SynEditor::BackgroundActivities::g_cmakeProcess.Wait();
-        if (SynEditor::BackgroundActivities::g_cmakeProcess.GetExitCode() !=
+        SynEditor::BackgroundActivities::BuildAssets(ProjectDirectory.cstr());
+        SynEditor::BackgroundActivities::g_assetProcess.Wait();
+        if (SynEditor::BackgroundActivities::g_assetProcess.GetExitCode() !=
             0) {
             Syngine::Logger::Error(
                 "Project asset import failed: " +
-                SynEditor::BackgroundActivities::g_cmakeProcess.Output());
+                SynEditor::BackgroundActivities::g_assetProcess.Output());
             SynEditor::BackgroundActivities::HideStartupScreen();
             SDL_ShowSimpleMessageBox(
                 SDL_MESSAGEBOX_ERROR,
@@ -182,6 +185,7 @@ int AppMain(int argc, char* argv[]) {
         }
     }
 
+    // Start editor
     SynEditor::BackgroundActivities::g_loadingText = "Importing assets";
     SynEditor::BackgroundActivities::RenderStartupScreen();
     Syngine::Debug::GizmoOverlay::Preload(
@@ -270,12 +274,40 @@ int AppMain(int argc, char* argv[]) {
             editorUi.CancelGizmoEdit();
             SynEditor::History::Redo();
         } });
+    InputAction::RegisterAction(
+        "a",
+        "a",
+        "",
+        Syngine::KeyBinding(Syngine::Scancode::K),
+        { .onPressed = [&ProjectDirectory]() {
+            // save material test
+            MaterialManager::SaveMaterialToFile(
+                MaterialManager::GetDefaultMaterialPBR(),
+                std::string(ProjectDirectory.cstr()) +
+                    "/default_pbr_material.mat");
+            const auto gos = GameObjectRegistry::GetGameObjectsWithComponent(
+                SYN_COMPONENT_MESH);
+            const auto go               = gos.front();
+            const auto meshComponent    = go->GetComponent<MeshComponent>();
+            const auto materialInstance = meshComponent->GetMaterialInstance(0);
+            const auto material         = materialInstance->GetMaterial();
+            MaterialManager::SaveMaterialToFile(
+                *GameObjectRegistry::GetGameObjectsWithComponent(
+                     SYN_COMPONENT_MESH)
+                     .front()
+                     ->GetComponent<MeshComponent>()
+                     ->GetMaterialInstance(0)
+                     ->GetMaterial(),
+                std::string(ProjectDirectory.cstr()) +
+                    "/default_mesh_material.mat");
+        } });
 
     InputAction::RegisterMouseMoveEvent(EditorScene::HandleMouseMovement);
     InputAction::RegisterScrollEvent(EditorScene::HandleMouseScroll);
 
     editorReady = true;
 
+    // Set window
     SynEditor::BackgroundActivities::HideStartupScreen();
     if (((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0 &&
          !SDL_RestoreWindow(window)) ||
@@ -288,6 +320,8 @@ int AppMain(int argc, char* argv[]) {
     Syngine::Window::_SetRememberWindowSize(true);
     Syngine::Window::SetWindowVisible(true);
     Logger::Info("Starting event loop", true);
+
+    // Main editor loop
     while (engine.IsRunning()) {
         Profiler::Reset();
         {
@@ -299,9 +333,9 @@ int AppMain(int argc, char* argv[]) {
         }
     }
 
-    // Cleanup - must happen before the engine (and bgfx) shut down, since
-    // these hold bgfx handles that aren't tied to syngine's own resource
-    // tracking.
+    // Cleanup must happen before the engine shuts down, since
+    // the editor holds bgfx handles that aren't tied to Syngine's own resource
+    // tracking
     const bool savedCloseTime = projects.RecordProjectClose();
     if (!savedCloseTime) {
         SDL_ShowSimpleMessageBox(

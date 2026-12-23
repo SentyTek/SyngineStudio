@@ -7,20 +7,19 @@
 // ╰──────────────────────────────────────╯
 
 #include "History.h"
+#include "AssetWindow.hpp"
 
-#include <Syngine/Core/Logger.h>
+#include <SDL3/SDL.h>
+#include <Syngine/Syngine.h>
 #include <Syngine/GameObjects/ComponentRegistry.h>
-#include <Syngine/GameObjects/GameObject.h>
-#include <Syngine/GameObjects/Components/CameraComponent.h>
-#include <Syngine/GameObjects/Components/PlayerComponent.h>
-#include <Syngine/GameObjects/Components/TransformComponent.h>
-#include <Syngine/Graphics/Rendering/Renderer.h>
-#include <Syngine/Scene/GameObjectRegistry.h>
 
 #include <algorithm>
 #include <charconv>
 #include <utility>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 
 namespace SynEditor {
 using namespace Syngine;
@@ -29,7 +28,26 @@ std::vector<HistoryAction> History::m_Actions;
 std::vector<HistoryAction> History::m_RedoActions;
 uint64_t                   History::m_Revision = 0;
 
+void History::MarkSceneChanged() {
+    ++m_Revision;
+    m_RedoActions.clear();
+}
+
 namespace {
+bool AffectsScene(const HistoryAction& action) {
+    if (action.type == HistoryActionType::AddAsset) return false;
+    if (action.type != HistoryActionType::Group) return true;
+    return std::any_of(
+        action.actions.begin(), action.actions.end(), AffectsScene);
+}
+
+bool ContainsAsset(const HistoryAction& action) {
+    if (action.type == HistoryActionType::AddAsset) return true;
+    return action.type == HistoryActionType::Group &&
+           std::any_of(
+               action.actions.begin(), action.actions.end(), ContainsAsset);
+}
+
 GameObject* FindObject(const Syngine::UUID& id) {
     return const_cast<GameObject*>(GameObjectRegistry::GetGameObjectByID(id));
 }
@@ -273,6 +291,67 @@ bool RestoreComponentRelations(const HistoryAction& action,
 
 bool History::_Apply(HistoryAction& action, bool undo) {
     switch (action.type) {
+    case HistoryActionType::AddAsset: {
+        namespace fs = std::filesystem;
+        const fs::path  path(action.assetPath);
+        std::error_code ec;
+        if (undo) {
+            const auto status = fs::symlink_status(path, ec);
+            if (ec || (action.assetDirectory ? !fs::is_directory(status)
+                                             : !fs::is_regular_file(status))) {
+                Logger::Error("Cannot undo asset creation; item is missing or "
+                              "has changed type: " +
+                              action.assetPath);
+                return false;
+            }
+            if (!action.assetDirectory) {
+                std::ifstream input(path, std::ios::binary);
+                if (!input) {
+                    Logger::Error("Cannot read asset for undo: " +
+                                  action.assetPath);
+                    return false;
+                }
+                std::vector<char> contents(
+                    (std::istreambuf_iterator<char>(input)),
+                    std::istreambuf_iterator<char>());
+                if (input.bad()) {
+                    Logger::Error("Cannot read asset for undo: " +
+                                  action.assetPath);
+                    return false;
+                }
+                action.assetContents = std::move(contents);
+            }
+            if (!fs::remove(path, ec) || ec) {
+                Logger::Error(
+                    "Cannot undo asset creation: " + action.assetPath +
+                    (ec ? ": " + ec.message() : ""));
+                return false;
+            }
+            return true;
+        }
+        if (action.assetDirectory) {
+            if (!fs::create_directory(path, ec) || ec) {
+                Logger::Error(
+                    "Cannot redo asset creation: " + action.assetPath +
+                    (ec ? ": " + ec.message() : " already exists"));
+                return false;
+            }
+            return true;
+        }
+        scl::stream file;
+        if (!file.open(scl::path(action.assetPath), scl::OpenMode::RWTRUNC)) {
+            Logger::Error("Cannot redo asset creation: " + action.assetPath);
+            return false;
+        }
+        if (!file.write(action.assetContents.data(),
+                        action.assetContents.size())) {
+            Logger::Error("Cannot redo asset creation: " + action.assetPath);
+            return false;
+        }
+        file.flush();
+        file.close();
+        return true;
+    }
     case HistoryActionType::Group: {
         size_t     applied = 0;
         const auto index   = [&](size_t i) {
@@ -424,18 +503,24 @@ void History::Undo() {
     if (m_Actions.empty()) return;
     HistoryAction action = m_Actions.back();
     if (!_Apply(action, true)) return;
+    const bool affectsScene  = AffectsScene(action);
+    const bool containsAsset = ContainsAsset(action);
     m_RedoActions.push_back(std::move(action));
     m_Actions.pop_back();
-    ++m_Revision;
+    if (affectsScene) ++m_Revision;
+    if (containsAsset) AssetWindow::RebuildTree();
 }
 
 void History::Redo() {
     if (m_RedoActions.empty()) return;
     HistoryAction action = m_RedoActions.back();
     if (!_Apply(action, false)) return;
+    const bool affectsScene  = AffectsScene(action);
+    const bool containsAsset = ContainsAsset(action);
     m_Actions.push_back(std::move(action));
     m_RedoActions.pop_back();
-    ++m_Revision;
+    if (affectsScene) ++m_Revision;
+    if (containsAsset) AssetWindow::RebuildTree();
 }
 
 bool History::_Prepare(HistoryAction& action) {
@@ -489,10 +574,28 @@ bool History::AddAction(const HistoryAction& action) {
     if (!_Prepare(saved)) return false;
     m_Actions.push_back(std::move(saved));
     m_RedoActions.clear();
-    ++m_Revision;
+    if (AffectsScene(action)) ++m_Revision;
     if (m_Actions.size() > SYNINT_MAX_HISTORY)
         m_Actions.erase(m_Actions.begin());
     return true;
+}
+
+bool History::RecordAssetCreation(
+    const std::vector<std::pair<std::string, bool>>& paths) {
+    if (paths.empty()) {
+        Logger::Error("Cannot record asset creation without paths");
+        return false;
+    }
+    HistoryAction group{};
+    group.type = HistoryActionType::Group;
+    for (const auto& [path, directory] : paths) {
+        HistoryAction item{};
+        item.type           = HistoryActionType::AddAsset;
+        item.assetPath      = path;
+        item.assetDirectory = directory;
+        group.actions.push_back(std::move(item));
+    }
+    return AddAction(group);
 }
 
 void History::AddActions(std::vector<HistoryAction> actions) {

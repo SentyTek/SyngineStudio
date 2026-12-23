@@ -9,7 +9,7 @@
 #include "ProjectSelector.hpp"
 
 #include <Syngine/Syngine.h>
-#include "Syngine/Utils/FsUtils.h"
+#include <src/Syngine/Utils/FsUtils.h>
 
 #include "Background.h"
 #include "Process.hpp"
@@ -31,7 +31,7 @@ namespace SynEditor {
 
 namespace {
 std::string PathText(const std::filesystem::path& path) {
-    const auto text = path.u8string();
+    const auto text = path.string();
     return std::string(text.begin(), text.end());
 }
 
@@ -158,6 +158,13 @@ bool ProjectSelector::Load() {
         return false;
     }
 
+    const auto*       editor     = doc.find_attribute("textEditor");
+    const std::string textEditor = editor ? editor->data().cstr() : "";
+    const auto*       buildInReleaseModeAttr =
+        doc.find_attribute("buildInReleaseMode");
+    m_buildInReleaseMode =
+        buildInReleaseModeAttr && buildInReleaseModeAttr->data() == "1";
+
     // build project tree
     std::vector<ProjectEntry> entries;
     for (const auto* element : doc.children()) {
@@ -227,7 +234,8 @@ bool ProjectSelector::Load() {
         }
     }
 
-    m_entries = std::move(entries);
+    m_entries    = std::move(entries);
+    m_textEditor = textEditor;
     return true;
 }
 
@@ -236,6 +244,10 @@ bool ProjectSelector::Save() {
     doc.set_tag("Projects");
 
     doc.add_attr(doc.new_attr("Version", SYNSTUDIO_PROJECT_VERSION));
+    if (!m_textEditor.empty())
+        doc.add_attr(doc.new_attr("textEditor", m_textEditor));
+    doc.add_attr(
+        doc.new_attr("buildInReleaseMode", m_buildInReleaseMode ? "1" : "0"));
 
     for (const auto& entry : m_entries) {
         auto* node = doc.new_elem(entry.folder ? "Folder" : "Project");
@@ -275,6 +287,20 @@ bool ProjectSelector::Save() {
     output.flush();
     output.close();
     return true;
+}
+
+bool ProjectSelector::SetTextEditor(const std::string& path) {
+    auto old     = m_textEditor;
+    m_textEditor = path;
+    if (Save()) return true;
+    m_textEditor = std::move(old);
+    return false;
+}
+
+bool ProjectSelector::SetBuildInReleaseMode(bool buildInReleaseMode) {
+    m_buildInReleaseMode = buildInReleaseMode;
+    if (Save()) return true;
+    return false;
 }
 
 bool ProjectSelector::SetLastScene(const std::string& path) {
@@ -379,7 +405,7 @@ bool ProjectSelector::FinishProjectCreation() {
     while (gitClone.IsRunning()) {
         SDL_Delay(16); // Add a small delay to avoid busy-waiting
         // Set loading text to last line of git output
-        BackgroundActivities::g_loadingText = getLastLine(gitClone.Output());
+        BackgroundActivities::g_subtitleText = getLastLine(gitClone.Output());
         BackgroundActivities::RenderStartupScreen();
     }
     if (gitClone.GetExitCode() != 0) {
@@ -387,14 +413,14 @@ bool ProjectSelector::FinishProjectCreation() {
         return false;
     }
 
-    BackgroundActivities::g_loadingText = "Downloading third-partysubmodules";
+    BackgroundActivities::g_loadingText = "Downloading third-party submodules";
     BackgroundActivities::RenderStartupScreen();
     Process gitInit;
     gitInit.Start("git submodule update --init --recursive",
                   m_pendingPath + "/engine");
     while (gitInit.IsRunning()) {
         SDL_Delay(16);
-        BackgroundActivities::g_loadingText = getLastLine(gitInit.Output());
+        BackgroundActivities::g_subtitleText = getLastLine(gitInit.Output());
         BackgroundActivities::RenderStartupScreen();
     }
     if (gitInit.GetExitCode() != 0) {
@@ -415,10 +441,30 @@ bool ProjectSelector::FinishProjectCreation() {
                              (m_newInitGit ? "y" : "n"),
                          m_pendingPath + "/engine/docs/");
 #endif
-    makeSynProject.Wait();
+    while (makeSynProject.IsRunning()) {
+        SDL_Delay(16);
+        BackgroundActivities::g_subtitleText =
+            getLastLine(makeSynProject.Output());
+        BackgroundActivities::RenderStartupScreen();
+    }
     if (makeSynProject.GetExitCode() != 0) {
         ShowError("Failed to create Syngine project: " +
                   makeSynProject.Output());
+        return false;
+    }
+
+    BackgroundActivities::g_loadingText = "Building asset tools";
+    BackgroundActivities::RenderStartupScreen();
+    BackgroundActivities::BuildProject(m_pendingPath, false, false, true);
+    while (BackgroundActivities::UpdateProjectBuild()) {
+        SDL_Delay(16);
+        BackgroundActivities::g_subtitleText =
+            getLastLine(BackgroundActivities::g_projectProcess.Output());
+        BackgroundActivities::RenderStartupScreen();
+    }
+    if (BackgroundActivities::g_projectProcess.GetExitCode() != 0) {
+        ShowError("Failed to build: " +
+                  BackgroundActivities::g_projectProcess.Output());
         return false;
     }
 
@@ -696,6 +742,8 @@ void ProjectSelector::Draw() {
         InputName("Name", m_newName, false);
         ImGui::Checkbox("Initialize git repository", &m_newInitGit);
 
+        ImGui::TextUnformatted("Recommended storage space: 10 GB");
+        ImGui::TextUnformatted("Project setup may take several minutes");
         ImGui::BeginDisabled(m_newName.empty());
         if (ImGui::Button("Create")) {
             RequestProjectCreation();

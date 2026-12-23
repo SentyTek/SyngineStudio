@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <string>
 
 #include "Process.hpp"
@@ -19,6 +20,7 @@
 namespace SynEditor {
 
 class BackgroundActivities {
+    enum ProcessType { Asset, Project, None };
     static SDL_Window*   g_startupWindow;
     static SDL_Renderer* g_startupRenderer;
     static SDL_Texture*  g_startupTexture;
@@ -27,21 +29,43 @@ class BackgroundActivities {
     static TTF_Font*       g_titleFont;
     static TTF_Font*       g_subtitleFont;
     static TTF_Text*       g_titleObj;
+    static TTF_Text*       g_loadingTextObj;
     static TTF_Text*       g_subtitleObj;
+    static ProcessType     curProcess;
+    static std::string     sourceDir;
+    static bool            g_buildJustTools;
+    static int projectBuildState; // 0 = not started, 1 = cmake, 2 = ninja
+    static int MAX_POPUP_HEIGHT;
+
+#ifdef _WIN32
+    static std::filesystem::path FindMSVC();
+#endif
 
   public:
-    static Process     g_cmakeProcess;
+    static Process     g_assetProcess;
+    static Process     g_projectProcess;
     static bool        g_showCmakePopup;
     static std::string g_loadingText;
+    static std::string g_subtitleText;
 
-    static void Update();
-    static void RenderCmake();
+    static void RenderBuildPopup();
 
-    static void RunCmake(const std::string& sourceDir);
+    static void BuildAssets(const std::string& sourceDir,
+                            bool               showPopup   = true,
+                            bool               releaseMode = false);
+    static void BuildProject(const std::string& sourceDir,
+                             bool               showPopup      = true,
+                             bool               releaseMode    = false,
+                             bool               buildJustTools = false);
+
+    static bool UpdateProjectBuild();
 
     static bool ShowStartupScreen();
     static void RenderStartupScreen();
     static void HideStartupScreen();
+
+    static void PrepareBuild(const std::string& projectPath);
+    static void FinishBuild();
 };
 
 } // namespace SynEditor

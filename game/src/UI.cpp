@@ -7,16 +7,20 @@
 // ╰──────────────────────────────────────╯
 
 #include "UI.hpp"
+#include "AssetWindow.hpp"
 #include "Background.h"
 #include "IconManager.hpp"
+#include "Process.hpp"
 #include "SceneControls.h"
 #include "History.h"
+#include "MaterialInstanceAsset.hpp"
 #include "ProjectSelector.hpp"
 
 #include <Syngine/Syngine.h>
 
 #include <SDL3/SDL.h>
 
+#include "Syngine/GameObjects/Components/MeshComponent.h"
 #include "Syngine/Utils/Serializer.h"
 #include "bgfx/bgfx.h"
 #include "imgui/backends/imgui_impl_bgfx.hpp"
@@ -26,7 +30,10 @@
 #include <cstring>
 #include <memory>
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <mutex>
 
@@ -46,8 +53,384 @@ uint32_t                   AssetWindow::g_shownAssetsTotalSizeDisk = 0;
 uint32_t                   AssetWindow::g_shownAssetsTotalSizeVFS  = 0;
 AssetDirectory*            AssetWindow::m_currentDirectory         = nullptr;
 std::vector<FavoriteEntry> AssetWindow::g_favorites;
+ProjectSelector*           UI::m_projects = nullptr;
 
 namespace {
+namespace fs = std::filesystem;
+
+Syngine::GameObject* FindObjectByPersistentID(const Syngine::UUID& id) {
+    for (const auto& [runtimeID, object] :
+         Syngine::GameObjectRegistry::GetAllGameObjects()) {
+        if (object.GetPersistentID() == id)
+            return const_cast<Syngine::GameObject*>(&object);
+    }
+    return nullptr;
+}
+
+bool WriteEditorFile(const fs::path& path,
+                     scl::stream&    data,
+                     bool            replace,
+                     std::string&    error) {
+    const fs::path outputPath =
+        replace ? fs::path(path.string() + "." +
+                           Syngine::GenerateUUID().ToString() + ".tmp")
+                : path;
+    SDL_IOStream* file = SDL_IOFromFile(outputPath.string().c_str(), "wbx");
+    if (!file) {
+        error = "Cannot create " + outputPath.string() + ": " + SDL_GetError();
+        return false;
+    }
+    const size_t size    = static_cast<size_t>(data.tell());
+    const bool   written = SDL_WriteIO(file, data.data(), size) == size;
+    if (!written)
+        error = "Cannot write " + outputPath.string() + ": " + SDL_GetError();
+    const bool closed = SDL_CloseIO(file);
+    if (!closed && written)
+        error = "Cannot close " + outputPath.string() + ": " + SDL_GetError();
+    if (!written || !closed) {
+        if (!SDL_RemovePath(outputPath.string().c_str()))
+            Syngine::Logger::Error("Cannot remove incomplete file: " +
+                                   outputPath.string());
+        return false;
+    }
+    if (replace &&
+        !SDL_RenamePath(outputPath.string().c_str(), path.string().c_str())) {
+        error = "Cannot replace " + path.string() + ": " + SDL_GetError();
+        if (!SDL_RemovePath(outputPath.string().c_str()))
+            Syngine::Logger::Error("Cannot remove temporary file: " +
+                                   outputPath.string());
+        return false;
+    }
+    return true;
+}
+
+bool LoadEditorMaterial(const fs::path&        instancePath,
+                        MaterialInstanceAsset& instance,
+                        scl::xml::XmlDocument& master,
+                        std::string&           error) {
+    if (instancePath.empty() || instancePath.extension() != ".matinst") {
+        error = "Invalid editor material instance path.";
+        return false;
+    }
+    scl::xml::XmlDocument doc;
+    if (!doc.load_file(instancePath.string().c_str()) || !instance.Read(doc)) {
+        error = "Cannot read material instance: " + instancePath.string();
+        return false;
+    }
+    const fs::path masterFile(instance.master);
+    if (masterFile.empty() || masterFile.has_root_path() ||
+        masterFile.extension() != ".mat" ||
+        !master.load_file((instancePath.parent_path() / masterFile)
+                              .lexically_normal()
+                              .string()
+                              .c_str()) ||
+        master.tag() != "Material" || !master.find_attr("Version") ||
+        master.find_attr("Version")->data() != "1.0") {
+        error = "Cannot read master material: " + instance.master;
+        return false;
+    }
+    return true;
+}
+
+bool MasterParameter(scl::xml::XmlDocument& doc,
+                     const std::string&     name,
+                     MaterialValue&         value) {
+    const auto sections = doc.find_children("Parameters");
+    if (sections.size() != 1) return false;
+    for (const auto* param : sections.front()->find_children("Parameter")) {
+        const auto* paramName  = param->find_attribute("name");
+        const auto* paramValue = param->find_attribute("value");
+        if (paramName && paramName->data() == name.c_str())
+            return paramValue && paramValue->data() &&
+                   DecodeMaterialValue(paramValue->data().cstr(), value);
+    }
+    return false;
+}
+
+bool PrepareEditorMaterial(
+    Syngine::MaterialInstance&                          current,
+    const MaterialInstanceAsset&                        asset,
+    scl::xml::XmlDocument&                              master,
+    std::vector<std::pair<std::string, MaterialValue>>& values,
+    std::string&                                        error) {
+    const auto* shader     = current.GetShader();
+    const auto* shaderName = master.find_attr("shader");
+    if (!shader || !shader->isValid || !shaderName ||
+        shaderName->data() != shader->GetNameForEditor().c_str()) {
+        error =
+            "The material's shader does not match the mesh: " + asset.master;
+        return false;
+    }
+    for (const auto& desc : shader->GetMaterialParameters()) {
+        MaterialValue base{}, currentValue{};
+        if (!MasterParameter(master, desc.name, base)) {
+            error = "Invalid master material parameter: " + desc.name;
+            return false;
+        }
+        if (!current.GetParameterForEditor(desc.name, currentValue)) {
+            error = "Cannot read material parameter: " + desc.name;
+            return false;
+        }
+        const auto* overrideValue = asset.Find(desc.name);
+        values.emplace_back(desc.name, overrideValue ? *overrideValue : base);
+    }
+    for (const auto& value : asset.overrides) {
+        if (std::none_of(values.begin(), values.end(), [&](const auto& item) {
+                return item.first == value.name;
+            })) {
+            error = "Unknown material override: " + value.name;
+            return false;
+        }
+    }
+    return true;
+}
+
+struct MaterialDocumentCache {
+    std::string                          path;
+    std::filesystem::file_time_type      time;
+    std::optional<scl::xml::XmlDocument> document;
+
+    scl::xml::XmlDocument* Load(const std::string& filename) {
+        std::error_code ec;
+        const auto modified = std::filesystem::last_write_time(filename, ec);
+        if (ec) {
+            document.reset();
+            return nullptr;
+        }
+        if (!document || path != filename || time != modified) {
+            path = filename;
+            time = modified;
+            document.emplace();
+            if (!document->load_file(filename.c_str())) {
+                document.reset();
+                return nullptr;
+            }
+        }
+        return &*document;
+    }
+};
+
+bool DrawMaterialParameter(const Syngine::MaterialParameterDesc& desc,
+                           MaterialValue&                        value) {
+    const size_t width = desc.type == Syngine::UniformType::VEC4   ? 4
+                         : desc.type == Syngine::UniformType::MAT3 ? 9
+                         : desc.type == Syngine::UniformType::MAT4 ? 16
+                                                                   : 0;
+    if (!width || !desc.count ||
+        width * desc.count > value.size() / sizeof(float)) {
+        ImGui::Text("%s: unsupported value", desc.name.c_str());
+        return false;
+    }
+
+    std::array<float, 16> values{};
+    const size_t          size = width * desc.count * sizeof(float);
+    std::memcpy(values.data(), value.data(), size);
+    ImGui::TextUnformatted(desc.name.c_str());
+    const int columns = desc.type == Syngine::UniformType::MAT3 ? 3 : 4;
+    const int rows    = static_cast<int>(width * desc.count) / columns;
+    bool      changed = false;
+    for (int row = 0; row < rows; ++row) {
+        ImGui::PushID(row);
+        if (columns == 3) {
+            changed |= ImGui::DragFloat3("##value",
+                                         values.data() + row * columns,
+                                         0.01f,
+                                         0.0f,
+                                         0.0f,
+                                         "%.3f");
+        } else {
+            changed |= ImGui::DragFloat4("##value",
+                                         values.data() + row * columns,
+                                         0.01f,
+                                         0.0f,
+                                         0.0f,
+                                         "%.3f");
+        }
+        ImGui::PopID();
+    }
+    if (changed) std::memcpy(value.data(), values.data(), size);
+    return changed;
+}
+
+bool DrawMaterialEditor(const AssetInfo& asset) {
+    const bool isInstance = asset.type == AssetType::MATERIAL_INSTANCE;
+    if (asset.type != AssetType::MATERIAL && !isInstance) return false;
+
+    static MaterialDocumentCache assetCache;
+    static MaterialDocumentCache masterCache;
+    auto* doc = assetCache.Load(asset.path.absoluteDiskPath);
+    if (!doc || doc->tag() != (isInstance ? "MaterialInstance" : "Material")) {
+        ImGui::TextUnformatted("Could not read material asset.");
+        return true;
+    }
+    const auto* version = doc->find_attr("Version");
+    if (!version || version->data() != "1.0") {
+        ImGui::TextUnformatted("Unsupported material version.");
+        return true;
+    }
+
+    scl::xml::XmlDocument* master = doc;
+    MaterialInstanceAsset  instance;
+    if (isInstance) {
+        if (!instance.Read(*doc)) {
+            ImGui::TextUnformatted("Invalid material instance.");
+            return true;
+        }
+        const std::filesystem::path relative(instance.master);
+        if (relative.empty() || relative.is_absolute() ||
+            relative.extension() != ".mat") {
+            ImGui::TextUnformatted("Invalid master material reference.");
+            return true;
+        }
+        const auto masterPath =
+            (std::filesystem::path(asset.path.absoluteDiskPath).parent_path() /
+             relative)
+                .lexically_normal();
+        ImGui::Text("Master material: %s", instance.master.c_str());
+        master = masterCache.Load(masterPath.string());
+        if (!master || master->tag() != "Material" ||
+            !master->find_attr("Version") ||
+            master->find_attr("Version")->data() != "1.0") {
+            ImGui::TextUnformatted("Could not load master material.");
+            return true;
+        }
+    } else if (ImGui::Button("Create Material Instance")) {
+        AssetWindow::RequestMaterialInstance(asset);
+    }
+
+    ImGui::SeparatorText("Textures");
+    const auto textureSections = master->find_children("Textures");
+    bool       hasTextures     = false;
+    for (const auto* section : textureSections) {
+        for (const auto* texture : section->find_children("Texture")) {
+            hasTextures       = true;
+            const auto* name  = texture->find_attribute("name");
+            const auto* stage = texture->find_attribute("stage");
+            const auto* flags = texture->find_attribute("samplerFlags");
+            ImGui::TextUnformatted(name && name->data()
+                                       ? name->data().cstr()
+                                       : "Missing texture slot name");
+            ImGui::Text(
+                "Stage: %s  Sampler flags: %s",
+                stage && stage->data() ? stage->data().cstr() : "missing",
+                flags && flags->data() ? flags->data().cstr() : "missing");
+        }
+    }
+    if (hasTextures)
+        ImGui::TextWrapped("Texture images are not stored in material files.");
+    else
+        ImGui::TextUnformatted("No texture slots in this material.");
+
+    ImGui::SeparatorText("Material Parameters");
+    const auto* shaderName = master->find_attr("shader");
+    if (!shaderName) {
+        ImGui::TextUnformatted("Material has no shader.");
+        return true;
+    }
+    ImGui::Text("Shader: %s", shaderName->data().cstr());
+    const auto* shader =
+        Syngine::ShaderManager::GetIfReady(shaderName->data().cstr());
+    const std::vector<Syngine::MaterialParameterDesc>* descriptions = nullptr;
+    if (shader) {
+        descriptions = &(*shader)->GetMaterialParameters();
+    } else {
+        static Syngine::ShaderMaterialMetadata metadata;
+        std::string                            message;
+        if (!AssetWindow::LoadShaderMetadata(
+                shaderName->data().cstr(), metadata, message)) {
+            ImGui::TextUnformatted(message.c_str());
+            return true;
+        }
+        descriptions = &metadata.parameters;
+    }
+
+    const auto sections = master->find_children("Parameters");
+    if (sections.empty()) {
+        ImGui::TextUnformatted("Material has no parameters.");
+        return true;
+    }
+
+    bool changed = false;
+    ImGui::PushID(asset.path.absoluteDiskPath.c_str());
+    ImGui::BeginDisabled(asset.source != AssetSource::GAME);
+    const auto parameters = sections.front()->find_children("Parameter");
+    for (const auto& desc : *descriptions) {
+        auto it =
+            std::find_if(parameters.begin(), parameters.end(), [&](auto* p) {
+                const auto* name = p->find_attr("name");
+                return name && name->data() == desc.name.c_str();
+            });
+        if (it == parameters.end() || !(*it)->find_attr("value")) {
+            ImGui::Text("%s: missing value", desc.name.c_str());
+            continue;
+        }
+        auto*       masterValue = (*it)->find_attr("value");
+        const auto* overrideValue =
+            isInstance ? instance.Find(desc.name) : nullptr;
+        if (!masterValue->data()) {
+            ImGui::Text("%s: missing value", desc.name.c_str());
+            continue;
+        }
+        MaterialValue masterBytes{};
+        const bool    valid =
+            DecodeMaterialValue(masterValue->data().cstr(), masterBytes);
+        MaterialValue bytes = overrideValue ? *overrideValue : masterBytes;
+        if (!valid) {
+            ImGui::Text("%s: invalid value", desc.name.c_str());
+            continue;
+        }
+
+        ImGui::PushID(desc.name.c_str());
+        bool parameterChanged = DrawMaterialParameter(desc, bytes);
+        if (overrideValue) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset")) {
+                instance.Reset(desc.name);
+                changed          = true;
+                parameterChanged = false;
+            }
+            ImGui::SetItemTooltip("Use the master material value.");
+        }
+        ImGui::PopID();
+        if (parameterChanged) {
+            if (isInstance)
+                instance.Set(desc.name, bytes, masterBytes);
+            else
+                masterValue->set_data(EncodeMaterialValue(bytes));
+            changed = true;
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
+    if (asset.source != AssetSource::GAME)
+        ImGui::TextUnformatted("Engine materials are read-only.");
+
+    if (changed) {
+        scl::stream output;
+        const bool  serialized = isInstance
+                                     ? instance.Write(output)
+                                     : doc->print(output).code == scl::xml::OK;
+        if (!serialized) {
+            Syngine::Logger::Error("Could not serialize material: " +
+                                   asset.path.absoluteDiskPath);
+            assetCache.document.reset();
+            return true;
+        }
+        scl::stream file;
+        if (!file.open(scl::path(asset.path.absoluteDiskPath),
+                       scl::OpenMode::RWTRUNC) ||
+            !file.write(output.data(), static_cast<size_t>(output.tell()))) {
+            Syngine::Logger::Error("Could not save material: " +
+                                   asset.path.absoluteDiskPath);
+        } else {
+            file.flush();
+            file.close();
+        }
+        assetCache.document.reset();
+    }
+    return true;
+}
+
 void SetParentWithHistory(Syngine::GameObject& object,
                           Syngine::GameObject* parent) {
     if (object.GetParent() == parent) return;
@@ -82,7 +465,10 @@ void RecordObjectUpdate(const Syngine::GameObject& object) {
 bool EditObjectText(const char*          label,
                     std::string&         value,
                     Syngine::GameObject& object) {
-    std::vector<char> buffer(std::max<size_t>(128, value.size() + 128), '\0');
+    if (value.length() >= 128) {
+        return false;
+    }
+    std::vector<char> buffer(128, '\0');
     std::copy(value.begin(), value.end(), buffer.begin());
     const bool changed = ImGui::InputText(
         label, buffer.data(), buffer.size(), ImGuiInputTextFlags_NoUndoRedo);
@@ -109,6 +495,459 @@ void FocusCurrentWindowOnRightClick() {
 }
 } // namespace
 
+bool UI::_CreateEditorMaterial(Syngine::GameObject&       object,
+                               uint8_t                    submesh,
+                               Syngine::MaterialInstance& instance,
+                               std::string&               error) {
+    auto*       mesh     = object.GetComponent<Syngine::MeshComponent>();
+    const auto* material = instance.GetMaterial();
+    const auto* shader   = instance.GetShader();
+    if (!mesh || !mesh->modelData.valid || !material || !shader ||
+        !shader->isValid) {
+        error = "The mesh or material is not ready.";
+        return false;
+    }
+
+    scl::stream masterOutput;
+    if (!Syngine::MaterialManager::SerializeMaterialForEditor(*material,
+                                                              masterOutput)) {
+        error = "Cannot serialize the master material; check the log.";
+        return false;
+    }
+    const fs::path  directory = fs::path(g_projectDirectory.cstr()) / "editor";
+    std::error_code ec;
+    fs::create_directories(directory, ec);
+    if (ec) {
+        error = "Cannot create editor directory: " + ec.message();
+        return false;
+    }
+    std::string name = material->name;
+    for (char& ch : name) {
+        if (static_cast<unsigned char>(ch) < 32 ||
+            std::strchr("<>:\"/\\|?*", ch))
+            ch = '_';
+    }
+    if (name.empty() || name == "." || name == "..") name = "Material";
+    if (name.size() > 80) name.resize(80);
+    while (!name.empty() && (name.back() == '.' || name.back() == ' '))
+        name.pop_back();
+    if (name.empty()) name = "Material";
+
+    fs::path masterPath;
+    bool     masterExists = false;
+    for (unsigned int i = 1;; ++i) {
+        masterPath =
+            directory /
+            (name + (i == 1 ? "" : " (" + std::to_string(i) + ")") + ".mat");
+        masterExists = fs::exists(masterPath, ec);
+        if (ec) {
+            error = "Cannot check master material: " + ec.message();
+            return false;
+        }
+        if (!masterExists) break;
+
+        scl::xml::XmlDocument candidate;
+        if (!candidate.load_file(masterPath.string().c_str()) ||
+            candidate.tag() != "Material" || !candidate.find_attr("Version") ||
+            candidate.find_attr("Version")->data() != "1.0" ||
+            !candidate.find_attr("name") ||
+            !candidate.find_attr("name")->data() ||
+            !candidate.find_attr("shader") ||
+            !candidate.find_attr("shader")->data()) {
+            error = "Cannot read master material: " + masterPath.string();
+            return false;
+        }
+        if (candidate.find_attr("name")->data() == material->name.c_str() &&
+            candidate.find_attr("shader")->data() ==
+                shader->GetNameForEditor().c_str())
+            break;
+    }
+
+    scl::xml::XmlDocument master;
+    const std::string masterXml(static_cast<const char*>(masterOutput.data()),
+                                static_cast<size_t>(masterOutput.tell()));
+    if (!(masterExists ? master.load_file(masterPath.string().c_str())
+                       : master.load_string(masterXml))) {
+        error = "Cannot read master material: " + masterPath.string();
+        return false;
+    }
+    MaterialInstanceAsset asset;
+    for (const auto& desc : shader->GetMaterialParameters()) {
+        MaterialValue base{}, value{};
+        if (!MasterParameter(master, desc.name, base) ||
+            !instance.GetParameterForEditor(desc.name, value)) {
+            error = "Cannot read material parameter: " + desc.name;
+            return false;
+        }
+        asset.Set(desc.name, value, base);
+    }
+    fs::path instancePath;
+    for (unsigned int i = 1;; ++i) {
+        instancePath = directory /
+                       (name + " (Instance " + std::to_string(i) + ").matinst");
+        const bool exists = fs::exists(instancePath, ec);
+        if (ec) {
+            error = "Cannot check material instance: " + ec.message();
+            return false;
+        }
+        if (!exists) break;
+    }
+    asset.master = masterPath.filename().string();
+    scl::stream instanceOutput;
+    if (!asset.Write(instanceOutput)) {
+        error = "Cannot serialize material instance.";
+        return false;
+    }
+    if (!masterExists &&
+        !WriteEditorFile(masterPath, masterOutput, false, error))
+        return false;
+    if (!WriteEditorFile(instancePath, instanceOutput, false, error)) {
+        if (!masterExists && !SDL_RemovePath(masterPath.string().c_str()))
+            Syngine::Logger::Error(
+                "Cannot remove incomplete master material: " +
+                masterPath.string());
+        return false;
+    }
+
+    if (!mesh->CreateEditorMaterialInstance(submesh)) {
+        error = "Cannot create the submesh material instance.";
+        const bool instanceRemoved =
+            SDL_RemovePath(instancePath.string().c_str());
+        const bool masterRemoved =
+            masterExists || SDL_RemovePath(masterPath.string().c_str());
+        if (!instanceRemoved || !masterRemoved)
+            Syngine::Logger::Error("Cannot remove incomplete material assets.");
+        return false;
+    }
+    m_editorMaterials.push_back({ object.GetPersistentID(),
+                                  submesh,
+                                  instancePath.filename().string() });
+    m_editorMaterials.back().objectResolved = true;
+    m_editorMaterials.back().runtimeObject  = object.GetID();
+    History::MarkSceneChanged();
+    return true;
+}
+
+void UI::_UpdateEditorMaterials() {
+    const fs::path project(g_projectDirectory.cstr());
+    for (auto& link : m_editorMaterials) {
+        auto* object = const_cast<Syngine::GameObject*>(
+            Syngine::GameObjectRegistry::GetGameObjectByID(link.runtimeObject));
+        if (!object || object->GetPersistentID() != link.object) {
+            object = FindObjectByPersistentID(link.object);
+            if (object) link.runtimeObject = object->GetID();
+        }
+        if (!object) {
+            if (!link.objectResolved && !link.errorReported) {
+                Syngine::Logger::Error(
+                    "Material link references an unknown object: " +
+                    link.object.ToString());
+                link.errorReported = true;
+            }
+            continue;
+        }
+        if (!link.objectResolved) {
+            link.objectResolved = true;
+            link.errorReported  = false;
+        }
+        if (Syngine::GameObjectRegistry::IsRemovalPending(object->GetID()))
+            continue;
+        auto* mesh = object->GetComponent<Syngine::MeshComponent>();
+        if (!mesh || !mesh->modelData.valid ||
+            Syngine::GameObjectRegistry::IsComponentRemovalPending(
+                object, Syngine::SYN_COMPONENT_MESH))
+            continue;
+        auto* current = mesh->GetMaterialInstance(link.submesh);
+        if (!current) {
+            if (!link.errorReported)
+                Syngine::Logger::Error(
+                    "Material link has an invalid submesh: " +
+                    link.instanceFile);
+            link.errorReported = true;
+            link.applied       = false;
+            continue;
+        }
+        if (!current->GetShader() || !current->GetShader()->isValid) continue;
+        const auto report = [&](const std::string& message) {
+            if (!link.errorReported) Syngine::Logger::Error(message);
+            link.errorReported = true;
+            link.applied       = false;
+        };
+        std::error_code ec;
+        const auto      instancePath =
+            EditorMaterialInstancePath(project, link.instanceFile);
+        const auto instanceTime = fs::last_write_time(instancePath, ec);
+        if (ec) {
+            report("Cannot read material instance " + link.instanceFile + ": " +
+                   ec.message());
+            continue;
+        }
+        if (link.applied && mesh->HasEditorMaterialInstance(link.submesh) &&
+            link.instanceTime == instanceTime && !link.masterFile.empty()) {
+            const auto time = fs::last_write_time(
+                instancePath.parent_path() / link.masterFile, ec);
+            if (!ec && time == link.masterTime) continue;
+        }
+        MaterialInstanceAsset asset;
+        scl::xml::XmlDocument master;
+        std::string           error;
+        if (!LoadEditorMaterial(instancePath, asset, master, error)) {
+            report(error);
+            continue;
+        }
+        const auto masterTime =
+            fs::last_write_time(instancePath.parent_path() / asset.master, ec);
+        if (ec) {
+            report("Cannot read master material " + asset.master + ": " +
+                   ec.message());
+            continue;
+        }
+        if (link.applied && mesh->HasEditorMaterialInstance(link.submesh) &&
+            link.instanceTime == instanceTime && link.masterTime == masterTime)
+            continue;
+        std::vector<std::pair<std::string, MaterialValue>> values;
+        if (!PrepareEditorMaterial(*current, asset, master, values, error)) {
+            report(error);
+            continue;
+        }
+        auto* target = mesh->CreateEditorMaterialInstance(link.submesh);
+        if (!target) {
+            report("Cannot apply material instance: " + link.instanceFile);
+            continue;
+        }
+        for (const auto& [name, value] : values)
+            target->Set(name, value.data(), value.size());
+        link.instanceTime  = instanceTime;
+        link.masterTime    = masterTime;
+        link.masterFile    = asset.master;
+        link.applied       = true;
+        link.errorReported = false;
+    }
+}
+
+bool UI::_DrawProjectAssetPicker(
+    const char*                                    title,
+    std::initializer_list<const char*>             extensions,
+    const std::function<bool(const std::string&)>& select,
+    bool                                           caseInsensitive) {
+    if (ImGui::Button(title)) {
+        m_assetPickerSearch[0] = '\0';
+        CollectProjectAssets(fs::path(g_projectDirectory.cstr()),
+                             extensions,
+                             m_assetPickerFiles,
+                             m_assetPickerError,
+                             caseInsensitive);
+        ImGui::OpenPopup(title);
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float          height = std::min(600.0f, viewport->WorkSize.y * 0.9f);
+    ImGui::SetNextWindowSize(
+        ImVec2(std::min({ 420.0f, viewport->WorkSize.x * 0.9f, height * 0.7f }),
+               height),
+        ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(
+        viewport->GetWorkCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    bool accepted   = false;
+    bool pickerOpen = true;
+    if (ImGui::BeginPopupModal(title, &pickerOpen)) {
+        const ImVec2 pos  = ImGui::GetWindowPos();
+        const ImVec2 size = ImGui::GetWindowSize();
+        if ((ImGui::IsMouseClicked(ImGuiMouseButton_Left) ||
+             ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+             ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) &&
+            !ImGui::IsMouseHoveringRect(
+                pos, ImVec2(pos.x + size.x, pos.y + size.y), false)) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##asset-search",
+                                     "Search assets",
+                                     m_assetPickerSearch,
+                                     sizeof(m_assetPickerSearch));
+            if (!m_assetPickerError.empty())
+                ImGui::TextWrapped("%s", m_assetPickerError.c_str());
+            ImGui::BeginChild("AssetList");
+            bool found = false;
+            for (const auto& file : m_assetPickerFiles) {
+                if (!_ContainsInsensitive(file, m_assetPickerSearch)) continue;
+                found = true;
+                ImGui::PushID(&file);
+                const ImVec2 textPos = ImGui::GetCursorScreenPos();
+                const bool   clicked = ImGui::Selectable(
+                    "##asset", false, 0, ImVec2(0, ImGui::GetTextLineHeight()));
+                ImGui::GetWindowDrawList()->AddText(
+                    textPos, ImGui::GetColorU32(ImGuiCol_Text), file.c_str());
+                if (clicked && select(file)) {
+                    accepted = true;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::PopID();
+            }
+            if (!found) ImGui::TextUnformatted("No matching assets found.");
+            ImGui::EndChild();
+        }
+        ImGui::EndPopup();
+    }
+    return accepted;
+}
+
+void UI::_DrawMeshMaterialEditor(Syngine::GameObject&       object,
+                                 uint8_t                    submesh,
+                                 Syngine::MaterialInstance& instance) {
+    const auto* material = instance.GetMaterial();
+    const auto* shader   = instance.GetShader();
+    if (!material || !shader || !shader->isValid) {
+        ImGui::TextUnformatted("Material shader is not ready.");
+        return;
+    }
+
+    ImGui::Indent();
+    auto link =
+        std::find_if(m_editorMaterials.begin(),
+                     m_editorMaterials.end(),
+                     [&](const auto& item) {
+                         return item.object == object.GetPersistentID() &&
+                                item.submesh == submesh;
+                     });
+    const auto* mesh  = object.GetComponent<Syngine::MeshComponent>();
+    const bool  ready = link != m_editorMaterials.end() && link->applied &&
+                        mesh && mesh->modelData.valid &&
+                        mesh->HasEditorMaterialInstance(submesh);
+    if (link == m_editorMaterials.end()) {
+        if (ImGui::Button("Create instance to edit")) {
+            std::string error;
+            if (!_CreateEditorMaterial(object, submesh, instance, error)) {
+                Syngine::Logger::Error(error);
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                         "Material",
+                                         error.c_str(),
+                                         Syngine::Window::_GetSDLWindow());
+            } else {
+                ImGui::Unindent();
+                return;
+            }
+        }
+        ImGui::SameLine();
+    } else {
+        ImGui::Text("Instance: %s", link->instanceFile.c_str());
+        if (!ready) ImGui::TextUnformatted("Material instance is unavailable.");
+    }
+    if (_DrawProjectAssetPicker(
+            "Select Material",
+            { ".matinst" },
+            [&](const std::string& selectedMaterial) {
+                MaterialInstanceAsset                              asset;
+                scl::xml::XmlDocument                              master;
+                std::vector<std::pair<std::string, MaterialValue>> values;
+                std::string                                        error;
+                const auto instancePath = EditorMaterialInstancePath(
+                    fs::path(g_projectDirectory.cstr()), selectedMaterial);
+                if (!LoadEditorMaterial(instancePath, asset, master, error) ||
+                    !PrepareEditorMaterial(
+                        instance, asset, master, values, error)) {
+                    Syngine::Logger::Error(error);
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                             "Select Material",
+                                             error.c_str(),
+                                             Syngine::Window::_GetSDLWindow());
+                    return false;
+                } else {
+                    if (link == m_editorMaterials.end() ||
+                        EditorMaterialInstancePath(
+                            fs::path(g_projectDirectory.cstr()),
+                            link->instanceFile)
+                                .lexically_normal() !=
+                            instancePath.lexically_normal() ||
+                        !link->applied) {
+                        EditorMaterialLink replacement{
+                            object.GetPersistentID(), submesh, selectedMaterial
+                        };
+                        replacement.objectResolved = true;
+                        replacement.runtimeObject  = object.GetID();
+                        if (link == m_editorMaterials.end())
+                            m_editorMaterials.push_back(std::move(replacement));
+                        else
+                            *link = std::move(replacement);
+                        History::MarkSceneChanged();
+                    }
+                    return true;
+                }
+            },
+            false)) {
+        ImGui::Unindent();
+        return;
+    }
+    ImGui::SeparatorText("Textures");
+    const auto& textures = shader->GetTextureParametersForEditor();
+    if (textures.empty()) ImGui::TextUnformatted("No texture slots.");
+    for (const auto& desc : textures) {
+        Syngine::TextureParameter texture{};
+        if (!instance.GetTextureForEditor(desc.name, texture)) {
+            ImGui::Text("%s: unavailable", desc.name.c_str());
+            continue;
+        }
+        ImGui::Text("%s (stage %u, sampler flags %u)",
+                    desc.name.c_str(),
+                    static_cast<unsigned int>(texture.stage),
+                    texture.samplerFlags);
+        if (bgfx::isValid(texture.handle))
+            ImGui::Image(Syngine::UI::Debug::SImGui::ToImGui(texture.handle),
+                         ImVec2(64, 64));
+        else
+            ImGui::TextUnformatted("No texture assigned.");
+    }
+
+    ImGui::SeparatorText("Material Parameters");
+    const auto& parameters = shader->GetMaterialParameters();
+    if (parameters.empty()) ImGui::TextUnformatted("No material parameters.");
+    ImGui::BeginDisabled(!ready);
+    for (const auto& desc : parameters) {
+        MaterialValue value{};
+        if (!instance.GetParameterForEditor(desc.name, value)) {
+            ImGui::Text("%s: unavailable", desc.name.c_str());
+            continue;
+        }
+        ImGui::PushID(desc.name.c_str());
+        if (DrawMaterialParameter(desc, value)) {
+            const auto instancePath = EditorMaterialInstancePath(
+                fs::path(g_projectDirectory.cstr()), link->instanceFile);
+            MaterialInstanceAsset asset;
+            scl::xml::XmlDocument master;
+            MaterialValue         base{};
+            std::string           error;
+            if (!LoadEditorMaterial(instancePath, asset, master, error) ||
+                !MasterParameter(master, desc.name, base)) {
+                if (error.empty())
+                    error = "Cannot read master parameter: " + desc.name;
+                Syngine::Logger::Error(error);
+            } else {
+                asset.Set(desc.name, value, base);
+                scl::stream output;
+                if (!asset.Write(output) ||
+                    !WriteEditorFile(instancePath, output, true, error)) {
+                    Syngine::Logger::Error(
+                        error.empty() ? "Cannot serialize material instance."
+                                      : error);
+                } else {
+                    instance.Set(desc.name, value.data(), value.size());
+                    std::error_code ec;
+                    link->instanceTime = fs::last_write_time(instancePath, ec);
+                    if (ec) {
+                        Syngine::Logger::Error(
+                            "Cannot check saved material instance: " +
+                            ec.message());
+                        link->applied = false;
+                    }
+                }
+            }
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndDisabled();
+    ImGui::Unindent();
+}
+
 struct UI::SceneDialogState {
     std::mutex  mutex;
     std::string path;
@@ -118,10 +957,117 @@ struct UI::SceneDialogState {
     bool        pending   = false;
 };
 
+void UI::_ShowEditorDialog() {
+    {
+        std::lock_guard lock(m_editorDialog->mutex);
+        if (m_editorDialog->pending) return;
+        m_editorDialog->pending = true;
+    }
+    auto* holder = new std::shared_ptr<SceneDialogState>(m_editorDialog);
+    SDL_ShowOpenFileDialog(
+        [](void* userdata, const char* const* files, int) {
+            std::unique_ptr<std::shared_ptr<SceneDialogState>> holder(
+                static_cast<std::shared_ptr<SceneDialogState>*>(userdata));
+            auto            state = *holder;
+            std::lock_guard lock(state->mutex);
+            if (!files) {
+                state->error = SDL_GetError();
+                if (state->error.empty())
+                    state->error = "The file dialog failed.";
+            } else if (files[0]) {
+                state->path = files[0];
+            }
+            state->completed = true;
+        },
+        holder,
+        Syngine::Window::_GetSDLWindow(),
+        nullptr,
+        0,
+        nullptr,
+        false);
+}
+
+void UI::_ProcessEditorDialog() {
+    std::string path, error;
+    {
+        std::lock_guard lock(m_editorDialog->mutex);
+        if (!m_editorDialog->completed) return;
+        m_editorDialog->completed = false;
+        m_editorDialog->pending   = false;
+        path                      = std::move(m_editorDialog->path);
+        error                     = std::move(m_editorDialog->error);
+        m_editorDialog->path.clear();
+        m_editorDialog->error.clear();
+    }
+    if (!error.empty()) {
+        Syngine::Logger::Error("Text editor dialog failed: " + error);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Text editor",
+                                 error.c_str(),
+                                 Syngine::Window::_GetSDLWindow());
+    } else if (!path.empty() && !m_projects->SetTextEditor(path)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Preferences",
+                                 "Could not save the text editor preference.",
+                                 Syngine::Window::_GetSDLWindow());
+    }
+}
+
+void UI::_OpenTextFile(const std::string& path) {
+    const auto& editor = m_projects->GetTextEditor();
+    if (editor.empty()) {
+        SDL_ShowSimpleMessageBox(
+            SDL_MESSAGEBOX_ERROR,
+            "Open asset",
+            "Choose a text editor in Edit > Preferences first.",
+            Syngine::Window::_GetSDLWindow());
+        m_showPreferences = true;
+        return;
+    }
+    std::string cmd = "\"" + editor + "\" \"" + path + "\"";
+
+    Process p;
+    p.Start(cmd);
+}
+
+void UI::_OpenAsset(const AssetInfo& asset) {
+    if (asset.type == AssetType::SCRIPT) {
+        _OpenTextFile(asset.path.absoluteDiskPath);
+    } else if (asset.type == AssetType::SCENE) {
+        m_pendingScene       = asset.path.absoluteDiskPath;
+        m_pendingSceneCreate = false;
+        m_confirmSceneChange = true;
+    } else {
+        Process p;
+#if _WIN32
+        p.Start("cmd.exe /C \"" + asset.path.absoluteDiskPath + "\"");
+#else
+        p.Start(asset.path.absoluteDiskPath);
+#endif
+    }
+}
+
+void UI::_DrawPreferences() {
+    if (!m_showPreferences) return;
+    if (ImGui::Begin("Preferences", &m_showPreferences)) {
+        ImGui::TextUnformatted("Text editor");
+        const auto& editor = m_projects->GetTextEditor();
+        ImGui::TextWrapped("%s",
+                           editor.empty() ? "Not selected" : editor.c_str());
+        if (ImGui::Button("Choose...")) _ShowEditorDialog();
+    }
+    if (ImGui::Checkbox("Build in Release Mode", &m_buildInReleaseMode)) {
+        // save to config
+        m_projects->SetBuildInReleaseMode(m_buildInReleaseMode);
+    }
+    ImGui::End();
+}
+
 void UI::_NewScene() {
     CancelGizmoEdit();
     m_selectedObject = nullptr;
     m_gizmoObject    = nullptr;
+    m_editorMaterials.clear();
     m_scene.reset();
     Syngine::GameObjectRegistry::Clear();
     Syngine::Renderer::SetActiveCamera(EditorScene::editorCamera);
@@ -148,7 +1094,21 @@ void UI::_UpdateWindowTitle() {
     SDL_SetWindowTitle(window, title.c_str());
 }
 
+bool UI::_ReadEditorMaterialLinks(const std::string&               path,
+                                  std::vector<EditorMaterialLink>& links) {
+    scl::xml::XmlDocument doc;
+    return doc.load_file(path.c_str()) && ReadEditorMaterialLinks(doc, links);
+}
+
 bool UI::_OpenScene(const std::string& path) {
+    if (std::filesystem::path(path).extension() != ".scene") {
+        Syngine::Logger::Error("Not a .scene file: " + path);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Open scene",
+                                 "Select a .scene file.",
+                                 Syngine::Window::_GetSDLWindow());
+        return false;
+    }
     auto data = Syngine::Serializer::Scene::LoadFromFile(path);
     if (!data.isValid) {
         SDL_ShowSimpleMessageBox(
@@ -158,9 +1118,19 @@ bool UI::_OpenScene(const std::string& path) {
             Syngine::Window::_GetSDLWindow());
         return false;
     }
+    std::vector<EditorMaterialLink> links;
+    if (!_ReadEditorMaterialLinks(path, links)) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                 "Open scene",
+                                 "Invalid editor material links. The current "
+                                 "scene was not changed.",
+                                 Syngine::Window::_GetSDLWindow());
+        return false;
+    }
     _NewScene();
     m_scene     = std::make_unique<Syngine::SceneInstance>(data, "", path);
     m_scenePath = path;
+    m_editorMaterials = std::move(links);
     if (!m_projects->SetLastScene(path))
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                                  "Project configuration",
@@ -178,7 +1148,25 @@ bool UI::_SaveScene(const std::string& path) {
             roots.push_back(id);
     }
     m_scene->SetGameObjects(std::move(roots));
-    if (!Syngine::Serializer::Scene::SaveToFile(path, *m_scene)) {
+    if (!Syngine::Serializer::Scene::SaveToFileForEditor(
+            path, *m_scene, [&](scl::xml::XmlDocument& doc) {
+                std::vector<EditorMaterialLink> links;
+                for (const auto& link : m_editorMaterials) {
+                    auto* object = FindObjectByPersistentID(link.object);
+                    if (!object) {
+                        if (!link.objectResolved) links.push_back(link);
+                        continue;
+                    }
+                    if (Syngine::GameObjectRegistry::IsRemovalPending(
+                            object->GetID()) ||
+                        !object->GetComponent<Syngine::MeshComponent>() ||
+                        Syngine::GameObjectRegistry::IsComponentRemovalPending(
+                            object, Syngine::SYN_COMPONENT_MESH))
+                        continue;
+                    links.push_back(link);
+                }
+                WriteEditorMaterialLinks(doc, links);
+            })) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                                  "Save scene",
                                  "Could not save the scene.",
@@ -204,7 +1192,7 @@ void UI::_ShowSceneDialog(bool save) {
     }
 
     auto* holder = new std::shared_ptr<SceneDialogState>(m_sceneDialog);
-    static const SDL_DialogFileFilter filters[] = { { "Scene XML", "xml" } };
+    static const SDL_DialogFileFilter filters[] = { { "Scene", "scene" } };
     auto callback = [](void* userdata, const char* const* files, int) {
         std::unique_ptr<std::shared_ptr<SceneDialogState>> holder(
             static_cast<std::shared_ptr<SceneDialogState>*>(userdata));
@@ -259,9 +1247,12 @@ void UI::_ProcessSceneDialog() {
                                  Syngine::Window::_GetSDLWindow());
     } else if (!path.empty()) {
         if (save) {
+            if (std::filesystem::path(path).extension() != ".scene")
+                path += ".scene";
             _SaveScene(path);
         } else {
             m_pendingScene       = path;
+            m_pendingSceneCreate = false;
             m_confirmSceneChange = true;
         }
     }
@@ -269,18 +1260,42 @@ void UI::_ProcessSceneDialog() {
 
 // type 0 = empty, 2 = with mesh, 3 = with mesh & rigidbody
 // shape 0 = cube, 1 = sphere
+// need to import object into project first so it can be built into project
 Syngine::GameObject& UI::_AddGameObject(int type, int shape) {
     Syngine::GameObject& gameObject =
         Syngine::GameObjectRegistry::CreateGameObject("GameObject");
     gameObject.AddComponent<Syngine::TransformComponent>();
     if (type > 1) {
+        scl::stream meshStream;
+        std::string meshPath;
+
         if (shape == 0) {
-            gameObject.AddComponent<Syngine::MeshComponent>(
-                "meshes/meshes.spk", "cube.glb", false);
+            meshStream = Syngine::Serializer::_ReadFromBundle(
+                "meshes/meshes.spk", "cube.glb");
+            meshPath = "/assets/meshes/cube.glb";
         } else if (shape == 1) {
-            gameObject.AddComponent<Syngine::MeshComponent>(
-                "meshes/meshes.spk", "sphere.glb", false);
+            meshStream = Syngine::Serializer::_ReadFromBundle(
+                "meshes/meshes.spk", "sphere.glb");
+            meshPath = "/assets/meshes/sphere.glb";
         }
+
+        if (!meshStream.data()) {
+            Syngine::Logger::Error("Failed to read mesh from bundle: " +
+                                   meshPath);
+            return gameObject;
+        }
+
+        std::string filePath = m_projects->Selected()->path + meshPath;
+
+        if (!std::filesystem::exists(filePath)) {
+            meshStream.seek(scl::StreamPos::start, 0);
+            scl::stream file;
+            file.open(scl::path(filePath), scl::OpenMode::WRITE, true);
+            file.write(meshStream);
+            file.close();
+            AssetWindow::RebuildTree();
+        }
+        gameObject.AddComponent<Syngine::MeshComponent>("", filePath, false);
     }
 
     if (type > 2) {
@@ -292,7 +1307,8 @@ Syngine::GameObject& UI::_AddGameObject(int type, int shape) {
         }
         gameObject.AddComponent<Syngine::RigidbodyComponent>(params);
     }
-    m_selectedObject = &gameObject;
+    m_selectedObject             = &gameObject;
+    AssetWindow::m_selectedAsset = nullptr;
 
     SynEditor::HistoryAction action;
     action.type     = SynEditor::HistoryActionType::AddObject;
@@ -379,7 +1395,8 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
         object->name.c_str());
 
     if (ImGui::IsItemClicked()) {
-        m_selectedObject = object;
+        m_selectedObject             = object;
+        AssetWindow::m_selectedAsset = nullptr;
     }
 
     bool shouldOpenRenamePopup = false;
@@ -457,6 +1474,68 @@ bool UI::_DrawHierarchyNode(Syngine::GameObject* object,
 }
 
 void UI::_RegisterInspectorWidgets() {
+    InspectorWidgets::drawMeshModelSelector =
+        [this](Syngine::MeshComponent& mesh) {
+            _DrawProjectAssetPicker(
+                "Select Model", { ".glb" }, [&](const std::string& file) {
+                    const auto path = fs::absolute(
+                        fs::path(g_projectDirectory.cstr()) / file);
+                    if (!mesh.LoadMeshFromFile(path.string(),
+                                               mesh.GetLoadTextures())) {
+                        const std::string error =
+                            "Cannot load model. Check the log for details.";
+                        Syngine::Logger::Error(error);
+                        SDL_ShowSimpleMessageBox(
+                            SDL_MESSAGEBOX_ERROR,
+                            "Select Model",
+                            error.c_str(),
+                            Syngine::Window::_GetSDLWindow());
+                        return false;
+                    }
+                    return true;
+                });
+        };
+    InspectorWidgets::drawBillboardTextureSelector =
+        [this](Syngine::BillboardComponent& billboard) {
+            _DrawProjectAssetPicker(
+                "Select Texture",
+                { ".png", ".jpg", ".jpeg" },
+                [&](const std::string& file) {
+                    const auto path = fs::absolute(
+                        fs::path(g_projectDirectory.cstr()) / file);
+                    if (!billboard.SetTextureFromFile(path.string())) {
+                        const std::string error =
+                            "Cannot load texture. Check the log for details.";
+                        Syngine::Logger::Error(error);
+                        SDL_ShowSimpleMessageBox(
+                            SDL_MESSAGEBOX_ERROR,
+                            "Select Texture",
+                            error.c_str(),
+                            Syngine::Window::_GetSDLWindow());
+                        return false;
+                    }
+                    return true;
+                });
+        };
+    InspectorWidgets::drawMeshMaterial =
+        [this](Syngine::GameObject&       object,
+               uint8_t                    submesh,
+               Syngine::MaterialInstance& instance) {
+            _DrawMeshMaterialEditor(object, submesh, instance);
+        };
+    InspectorWidgets::meshMaterialName =
+        [this](const Syngine::GameObject& object, uint8_t submesh) {
+            const auto it = std::find_if(
+                m_editorMaterials.begin(),
+                m_editorMaterials.end(),
+                [&](const auto& link) {
+                    return link.object == object.GetPersistentID() &&
+                           link.submesh == submesh;
+                });
+            return it == m_editorMaterials.end()
+                       ? std::string{}
+                       : fs::path(it->instanceFile).stem().string();
+        };
     InspectorRegistry::RegisterInspectorFunction(
         Syngine::DefaultComponents::SYN_COMPONENT_TRANSFORM,
         InspectorWidgets::DrawTransformWidget);
@@ -509,9 +1588,42 @@ void UI::Setup(std::string        projectName,
                                      "The favorites could not be saved.",
                                      Syngine::Window::_GetSDLWindow());
     };
+    AssetWindow::g_onCreateScene = [this](const std::string& path) {
+        m_pendingScene       = path;
+        m_pendingSceneCreate = true;
+        m_confirmSceneChange = true;
+    };
+    AssetWindow::g_onOpenAsset = [this](const AssetInfo& asset) {
+        _OpenAsset(asset);
+    };
+    AssetWindow::g_onOpenTextFile = [this](const std::string& path) {
+        _OpenTextFile(path);
+    };
 
-    m_sceneDialog = std::make_shared<SceneDialogState>();
-    m_scene       = std::make_unique<Syngine::SceneInstance>("Untitled");
+    AssetWindow::g_onPathRenamed = [this](const std::string& oldPath,
+                                          const std::string& newPath) {
+        if (m_scenePath.empty()) return;
+
+        auto relative =
+            std::filesystem::path(m_scenePath).lexically_relative(oldPath);
+
+        if (relative.empty() || *relative.begin() == "..") return;
+
+        m_scenePath = (std::filesystem::path(newPath) / relative)
+                          .lexically_normal()
+                          .string();
+
+        if (!m_projects->SetLastScene(m_scenePath))
+            SDL_ShowSimpleMessageBox(
+                SDL_MESSAGEBOX_ERROR,
+                "Project configuration",
+                "The last-opened scene could not be saved.",
+                Syngine::Window::_GetSDLWindow());
+    };
+
+    m_sceneDialog  = std::make_shared<SceneDialogState>();
+    m_editorDialog = std::make_shared<SceneDialogState>();
+    m_scene        = std::make_unique<Syngine::SceneInstance>("Untitled");
     if (!lastScene.empty()) _OpenScene(lastScene);
 
     _RegisterInspectorWidgets();
@@ -594,12 +1706,21 @@ void UI::_DuplicateSelectedObject() {
         Syngine::GameObjectRegistry::CloneGameObject(*m_selectedObject);
     if (Syngine::GameObject* parent = m_selectedObject->GetParent())
         clone.SetParent(parent);
-    m_selectedObject = &clone;
+    m_selectedObject             = &clone;
+    AssetWindow::m_selectedAsset = nullptr;
     History::AddAction({ HistoryActionType::AddObject, clone.GetID() });
 }
 
 void UI::Shutdown() {
-    AssetWindow::g_onFavoritesChanged = nullptr;
+    BackgroundActivities::g_projectProcess.Wait();
+    BackgroundActivities::FinishBuild();
+    InspectorWidgets::drawMeshMaterial = nullptr;
+    InspectorWidgets::meshMaterialName = nullptr;
+    AssetWindow::g_onFavoritesChanged  = nullptr;
+    AssetWindow::g_onCreateScene       = nullptr;
+    AssetWindow::g_onOpenAsset         = nullptr;
+    AssetWindow::g_onOpenTextFile      = nullptr;
+    AssetWindow::g_onPathRenamed       = nullptr;
     m_scene.reset();
     if (bgfx::isValid(m_logoTexture)) {
         bgfx::destroy(m_logoTexture);
@@ -627,6 +1748,7 @@ void UI::CancelGizmoEdit() {
 void UI::Draw(int frameNum) {
     ImGui::PushFont(m_font);
     _ProcessSceneDialog();
+    _ProcessEditorDialog();
     _UpdateWindowTitle();
     if (m_confirmSceneChange) {
         ImGui::OpenPopup("Discard scene changes?");
@@ -646,14 +1768,50 @@ void UI::Draw(int frameNum) {
                         "Project configuration",
                         "The last-opened scene could not be cleared.",
                         Syngine::Window::_GetSDLWindow());
+            } else if (m_pendingSceneCreate) {
+                scl::stream file;
+                if (!file.open(scl::path(m_pendingScene),
+                               scl::OpenMode::WRITE)) {
+                    Syngine::Logger::Error("Could not create scene");
+                    return;
+                }
+                const auto name =
+                    std::filesystem::path(m_pendingScene).stem().string();
+                Syngine::SceneInstance scene(
+                    std::string(name.begin(), name.end()));
+                if (Syngine::Serializer::Scene::SaveToFile(m_pendingScene,
+                                                           scene)) {
+                    AssetWindow::RebuildTree();
+                    m_selectedAsset = nullptr;
+                    _OpenScene(m_pendingScene);
+                    if (!History::RecordAssetCreation(
+                            { { m_pendingScene, false } }))
+                        Syngine::Logger::Error("The scene was created, "
+                                               "but could not be added "
+                                               "to history.");
+                } else {
+                    if (!SDL_RemovePath(m_pendingScene.c_str()))
+                        Syngine::Logger::Error(
+                            "Could not remove incomplete scene: " +
+                            std::string(SDL_GetError()));
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                             "Create scene",
+                                             "Could not save the new scene.",
+                                             Syngine::Window::_GetSDLWindow());
+                }
             } else {
                 _OpenScene(m_pendingScene);
             }
             m_pendingScene.clear();
+            m_pendingSceneCreate = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        if (ImGui::Button("Cancel")) {
+            m_pendingScene.clear();
+            m_pendingSceneCreate = false;
+            ImGui::CloseCurrentPopup();
+        }
         ImGui::EndPopup();
     }
 
@@ -673,7 +1831,9 @@ void UI::Draw(int frameNum) {
         m_gizmoObject = nullptr;
         m_gizmoStart  = Syngine::Serializer::DataNode();
     }
+    _UpdateEditorMaterials();
     DrawMainMenuBar();
+    _DrawPreferences();
     DrawMainDockspace();
 
     DrawScene();
@@ -681,8 +1841,13 @@ void UI::Draw(int frameNum) {
     DrawInspector();
     DrawConsole();
     DrawAssets();
+    BackgroundActivities::RenderBuildPopup();
 
-    ImGuiIO&   io = ImGui::GetIO();
+    if (AssetWindow::m_selectedAsset &&
+        AssetWindow::m_selectedAsset != m_selectedAsset)
+        m_selectedObject = nullptr;
+    m_selectedAsset = AssetWindow::m_selectedAsset;
+    ImGuiIO&   io   = ImGui::GetIO();
     const bool shortcutsEnabled =
         !io.WantTextInput &&
         !ImGui::IsPopupOpen(nullptr,
@@ -833,6 +1998,7 @@ void UI::DrawMainMenuBar() {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Scene")) {
                 m_pendingScene.clear();
+                m_pendingSceneCreate = false;
                 m_confirmSceneChange = true;
             }
             if (ImGui::MenuItem("Open Scene...", "Ctrl+O")) {
@@ -846,6 +2012,23 @@ void UI::DrawMainMenuBar() {
             }
             if (ImGui::MenuItem("Save Scene As...")) _ShowSceneDialog(true);
             ImGui::Separator();
+            if (ImGui::MenuItem("Build Project")) {
+                try {
+                    BackgroundActivities::PrepareBuild(
+                        m_projects->Selected()->path);
+                    BackgroundActivities::BuildProject(
+                        m_projects->Selected()->path,
+                        true,
+                        m_buildInReleaseMode);
+                } catch (const std::runtime_error& error) {
+                    BackgroundActivities::FinishBuild();
+                    Syngine::Logger::Error(error.what());
+                    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                             "Project build",
+                                             error.what(),
+                                             Syngine::Window::_GetSDLWindow());
+                }
+            }
             if (ImGui::MenuItem("Exit")) {
                 // Exit application
                 Syngine::Core::Quit();
@@ -861,7 +2044,7 @@ void UI::DrawMainMenuBar() {
                 // Redo action
             }
             ImGui::Separator();
-            ImGui::MenuItem("Preferences");
+            if (ImGui::MenuItem("Preferences")) m_showPreferences = true;
             ImGui::EndMenu();
         }
 
@@ -915,8 +2098,9 @@ void UI::DrawMainMenuBar() {
         }
 
         if (ImGui::BeginPopup("About")) {
-            ImGui::Text("Syngine Studio\nVersion: %s",
-                        SYNGINE_STUDIO_VERSION_STRING);
+            ImGui::Text("Syngine Studio\nVersion: %s.\t\t Based on Syngine %s",
+                        SYNGINE_STUDIO_VERSION_STRING,
+                        SYN_VERSION_STRING);
             ImGui::Separator();
             ImGui::Text("Licensed under the MIT License, with licensed "
                         "technology from:");
@@ -1215,7 +2399,8 @@ void UI::DrawScene() {
             EditorScene::editorCamera->ScreenPointToRay(screenPoint);
         auto hit = Syngine::Core::Get()->GetPhysicsManager()->Raycast(ray);
         if (hit.hit && hit.object) {
-            m_selectedObject = hit.object;
+            m_selectedObject             = hit.object;
+            AssetWindow::m_selectedAsset = nullptr;
         } else {
             m_selectedObject = nullptr;
         }
@@ -1475,6 +2660,24 @@ void UI::DrawInspector() {
         ImGui::Text("Asset size in VFS: %u KB",
                     m_selectedAsset->sizeVFS / 1000);
 
+        const bool isMaterial = DrawMaterialEditor(*m_selectedAsset);
+        if (!isMaterial && m_selectedAsset->type == AssetType::SCRIPT) {
+            if (ImGui::Button("Open Script")) _OpenAsset(*m_selectedAsset);
+        } else if (!isMaterial && m_selectedAsset->type == AssetType::SHADER &&
+                   !m_selectedAsset->shaderFiles.empty()) {
+            for (const auto& [label, suffix] :
+                 { std::pair{ "Open Vertex Shader", ".vert.bgsl" },
+                   std::pair{ "Open Fragment Shader", ".frag.bgsl" },
+                   std::pair{ "Open Varying Shader", ".vary.bgsl" } }) {
+                const auto* file = m_selectedAsset->FindShaderFile(suffix);
+                ImGui::BeginDisabled(!file);
+                if (ImGui::Button(label)) _OpenTextFile(*file);
+                ImGui::EndDisabled();
+            }
+        } else if (!isMaterial) {
+            if (ImGui::Button("Open")) _OpenAsset(*m_selectedAsset);
+        }
+
     } else {
         ImGui::Text("No object or asset selected :(");
     }
@@ -1592,11 +2795,8 @@ void UI::DrawAssets() {
 
     ImGui::Separator();
     if (ImGui::Button("Build Assets", ImVec2(-1, 0))) {
-        // configures and runs cmake in the project dir on a worker thread
-        ImGui::OpenPopup("Asset Build Output");
-        BackgroundActivities::RunCmake(g_projectDirectory.cstr());
+        BackgroundActivities::BuildAssets(g_projectDirectory.cstr());
     }
-    BackgroundActivities::RenderCmake();
     ImGui::EndChild();
 
     ImGui::SameLine();

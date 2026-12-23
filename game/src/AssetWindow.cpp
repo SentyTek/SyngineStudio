@@ -6,20 +6,122 @@
 // │ Licensed under the MIT License       │
 // ╰──────────────────────────────────────╯
 
-#include "AssetWindow.hpp"
-#include "SDL3/SDL_iostream.h"
-#include "Syngine/Utils/Serializer.h"
-#include "bgfx/bgfx.h"
-
 #include "IconManager.hpp"
-#include "imgui/backends/imgui_impl_bgfx.hpp"
+#include "AssetWindow.hpp"
+#include "ProjectSelector.hpp"
+#include "UI.hpp"
+#include "History.h"
+#include "MaterialInstanceAsset.hpp"
+#include "Process.hpp"
+#include "Syngine/Core/Logger.h"
+#include "Syngine/Utils/Serializer.h"
 #include "src/Syngine/Graphics/Resources/TextureHelpers.h"
 
+#include "bgfx/bgfx.h"
+#include "SDL3/SDL.h"
+#include "imgui/backends/imgui_impl_bgfx.hpp"
+
 #include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace SynEditor {
+
+namespace {
+
+std::string PathText(const std::filesystem::path& path) {
+    const auto text = path.string();
+    return std::string(text.begin(), text.end());
+}
+
+struct ShaderComponent {
+    std::string directory;
+    std::string name;
+    std::string suffix;
+};
+
+bool ParseShaderComponent(const std::string& path, ShaderComponent& component) {
+    std::string normalized = path;
+    std::replace(normalized.begin(), normalized.end(), '\\', '/');
+    const size_t separator = normalized.find_last_of('/');
+    if (separator == std::string::npos) return false;
+    const std::string filename = normalized.substr(separator + 1);
+    for (const char* suffix : { ".frag.bgsl", ".vert.bgsl", ".vary.bgsl" }) {
+        const size_t length = std::strlen(suffix);
+        if (filename.size() <= length ||
+            filename.compare(filename.size() - length, length, suffix) != 0)
+            continue;
+        component.directory = normalized.substr(0, separator);
+        if (std::strcmp(suffix, ".vary.bgsl") == 0) {
+            const size_t parent = component.directory.find_last_of('/');
+            if (parent == std::string::npos ||
+                component.directory.substr(parent + 1) != "varying")
+                return false;
+            component.directory.resize(parent);
+        }
+        component.name   = filename.substr(0, filename.size() - length);
+        component.suffix = suffix;
+        return true;
+    }
+    return false;
+}
+
+bool ValidAssetName(const std::string& name) {
+    if (name.empty() || name == "." || name == ".." || name.back() == '.' ||
+        name.back() == ' ')
+        return false;
+    if (name.size() >= 128) return false;
+    for (unsigned char c : name) {
+        if (c < 32 || std::strchr("<>:\"/\\|?*", c)) return false;
+    }
+    return true;
+}
+
+bool WriteNewFile(const std::string& path,
+                  const char*        contents,
+                  std::string&       error) {
+    scl::stream file;
+    if (!file.open(scl::path(path), scl::OpenMode::RWTRUNC)) {
+        error = "Could not create " + path;
+        return false;
+    }
+    if (!file.write(contents, std::strlen(contents))) {
+        error = "Could not write " + path;
+        return false;
+    }
+    file.flush();
+    file.close();
+    return true;
+}
+
+void CollectShaders(const AssetDirectory*     directory,
+                    std::vector<std::string>& shaders) {
+    if (!directory) return;
+    for (const auto& asset : directory->assets) {
+        if (asset.type == AssetType::SHADER &&
+            asset.FindShaderFile(".vert.bgsl") &&
+            asset.FindShaderFile(".frag.bgsl"))
+            shaders.push_back(asset.displayName);
+    }
+    for (const auto& child : directory->children)
+        CollectShaders(child.get(), shaders);
+}
+
+struct ShaderMetadataCacheEntry {
+    std::filesystem::file_time_type vertexTime;
+    std::filesystem::file_time_type fragmentTime;
+    Syngine::ShaderMaterialMetadata metadata;
+    std::string                     error;
+    bool                            success = false;
+};
+
+std::unordered_map<std::string, ShaderMetadataCacheEntry> shaderMetadataCache;
+
+} // namespace
 
 bool AssetWindow::ContainsInsensitive(const std::string& text,
                                       const char*        searchText) {
@@ -41,8 +143,135 @@ bool AssetWindow::ContainsInsensitive(const std::string& text,
                }) != text.end();
 }
 
+bool AssetWindow::LoadShaderMetadata(const std::string& shaderName,
+                                     Syngine::ShaderMaterialMetadata& metadata,
+                                     std::string&                     error,
+                                     bool                             refresh) {
+    const AssetInfo* found     = nullptr;
+    bool             ambiguous = false;
+    const auto       find      = [&](auto&&                self,
+                                     const AssetDirectory* directory) -> void {
+        if (!directory) return;
+        for (const auto& asset : directory->assets) {
+            if (asset.type != AssetType::SHADER ||
+                asset.displayName != shaderName ||
+                !asset.FindShaderFile(".vert.bgsl") ||
+                !asset.FindShaderFile(".frag.bgsl"))
+                continue;
+            if (found) ambiguous = true;
+            found = &asset;
+        }
+        for (const auto& child : directory->children) self(self, child.get());
+    };
+    find(find, g_rootDirectory.get());
+    if (!found || ambiguous) {
+        error = ambiguous ? "Shader name is ambiguous: " + shaderName
+                          : "Shader source not found: " + shaderName;
+        return false;
+    }
+
+    namespace fs                = std::filesystem;
+    const std::string& vertex   = *found->FindShaderFile(".vert.bgsl");
+    const std::string& fragment = *found->FindShaderFile(".frag.bgsl");
+    std::error_code    ec;
+    const auto         vertexTime = fs::last_write_time(vertex, ec);
+    if (ec) {
+        error = "Cannot read shader source: " + vertex + ": " + ec.message();
+        return false;
+    }
+    const auto fragmentTime = fs::last_write_time(fragment, ec);
+    if (ec) {
+        error = "Cannot read shader source: " + fragment + ": " + ec.message();
+        return false;
+    }
+    const auto cached = shaderMetadataCache.find(vertex);
+    if (!refresh && cached != shaderMetadataCache.end() &&
+        cached->second.vertexTime == vertexTime &&
+        cached->second.fragmentTime == fragmentTime) {
+        if (cached->second.success) metadata = cached->second.metadata;
+        error = cached->second.error;
+        return cached->second.success;
+    }
+
+    ShaderMetadataCacheEntry entry;
+    entry.vertexTime    = vertexTime;
+    entry.fragmentTime  = fragmentTime;
+    const auto tempRoot = fs::temp_directory_path(ec);
+    if (ec) {
+        error = "Cannot locate temporary directory: " + ec.message();
+        return false;
+    }
+    const fs::path tempDir = tempRoot / ("syngine-shader-meta-" +
+                                         Syngine::GenerateUUID().ToString());
+    if (!fs::create_directory(tempDir, ec)) {
+        error = "Cannot create temporary shader metadata directory: " +
+                (ec ? ec.message() : PathText(tempDir));
+        return false;
+    }
+
+    const auto quote = [](const std::string& text) {
+#ifdef _WIN32
+        return "\"" + text + "\"";
+#else
+        std::string quoted = "'";
+        for (char c : text) quoted += c == '\'' ? "'\\''" : std::string(1, c);
+        return quoted + "'";
+#endif
+    };
+    Process process;
+#ifdef _WIN32
+    process.Start(
+        quote((m_projectRoot + "/build/" +
+               (UI::GetProjects()->GetBuildInReleaseMode() ? "Release"
+                                                           : "Debug") +
+               "/tools/syntools.exe")
+                  .cstr()) +
+            " sm " + quote(PathText(fs::path(vertex).parent_path())) + " " +
+            quote("--output=" + PathText(tempDir)),
+        m_projectRoot.cstr());
+#else
+    process.Start(quote(m_projectRoot + "/build/" +
+                        (UI::GetProjects()->GetBuildInReleaseMode() ? "Release"
+                                                                    : "Debug") +
+                        "/tools/syntools") +
+                      " sm " + quote(PathText(fs::path(vertex).parent_path())) +
+                      " " + quote("--output=" + PathText(tempDir)),
+                  m_projectRoot.cstr());
+#endif
+    process.Wait();
+    if (process.GetExitCode() != 0) {
+        entry.error = "Cannot generate shader metadata: " + shaderName;
+        Syngine::Logger::Error(entry.error + "\n" + process.Output());
+    } else if (!Syngine::ShaderManager::LoadMaterialMetadataForEditor(
+                   PathText(tempDir / "meta.xml"),
+                   shaderName,
+                   entry.metadata)) {
+        entry.error = "Cannot read generated shader metadata: " + shaderName;
+    } else {
+        entry.success = true;
+    }
+
+    std::error_code cleanupError;
+    fs::remove(tempDir / "meta.xml", cleanupError);
+    if (cleanupError)
+        Syngine::Logger::Error("Cannot remove temporary shader metadata: " +
+                               cleanupError.message());
+    cleanupError.clear();
+    fs::remove(tempDir, cleanupError);
+    if (cleanupError)
+        Syngine::Logger::Error("Cannot remove temporary shader directory: " +
+                               cleanupError.message());
+
+    const auto it =
+        shaderMetadataCache.insert_or_assign(vertex, std::move(entry)).first;
+    if (it->second.success) metadata = it->second.metadata;
+    error = it->second.error;
+    return it->second.success;
+}
+
 void AssetWindow::BuildFileTree(scl::path   projectPath,
                                 std::string projectName) {
+    shaderMetadataCache.clear();
     m_projectRoot = projectPath;
     m_projectName = projectName;
 
@@ -221,12 +450,23 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
         }
 
         {
-            AssetType   type = vfsFile.endswith(".glb")   ? AssetType::MODEL
-                               : vfsFile.endswith(".bin") ? AssetType::SHADER
-                               : vfsFile.endswith(".png") ? AssetType::TEXTURE
-                                                          : AssetType::UNKNOWN;
-            std::string stem =
-                vfsFileStr.substr(vfsFileStr.find_last_of("/\\") + 1);
+            AssetType type =
+                vfsFile.endswith(".glb") ? AssetType::MODEL
+                : vfsFile.endswith(".bin") || vfsFile.endswith(".bgsl")
+                    ? AssetType::SHADER
+                : vfsFile.endswith(".png")     ? AssetType::TEXTURE
+                : vfsFile.endswith(".mat")     ? AssetType::MATERIAL
+                : vfsFile.endswith(".matinst") ? AssetType::MATERIAL_INSTANCE
+                : vfsFile.endswith(".scene")   ? AssetType::SCENE
+                : vfsFile.endswith(".lua") || vfsFile.endswith(".h") ||
+                        vfsFile.endswith(".hh") || vfsFile.endswith(".hpp") ||
+                        vfsFile.endswith(".hxx") || vfsFile.endswith(".c") ||
+                        vfsFile.endswith(".cc") || vfsFile.endswith(".cpp") ||
+                        vfsFile.endswith(".cxx") || vfsFile.endswith(".inl")
+                    ? AssetType::SCRIPT
+                    : AssetType::UNKNOWN;
+            const std::string stem =
+                PathText(std::filesystem::path(fileName).stem());
             const bool isGame   = projectFile != projectAssets.end() ||
                                   gameFile != gameFiles.end();
             scl::path  diskFile = projectFile != projectAssets.end()
@@ -263,6 +503,39 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
             });
         }
     }
+
+    std::unordered_map<std::string, size_t> shaders;
+    std::vector<AssetInfo>                  displayAssets;
+    for (auto& asset : allAssets) {
+        ShaderComponent component;
+        if (!ParseShaderComponent(asset.path.diskPath, component)) {
+            displayAssets.push_back(std::move(asset));
+            continue;
+        }
+        const std::string key =
+            component.directory + "/" + component.name + ".frag.bgsl";
+        const auto existing = shaders.find(key);
+        if (existing == shaders.end()) {
+            asset.shaderFiles.push_back(asset.path.absoluteDiskPath);
+            asset.path.diskPath = key;
+            asset.displayName   = component.name;
+            asset.type          = AssetType::SHADER;
+            asset.thumbnail     = IconManager::GetIcon("assets/shader");
+            shaders.emplace(key, displayAssets.size());
+            displayAssets.push_back(std::move(asset));
+        } else {
+            auto& shader = displayAssets[existing->second];
+            shader.shaderFiles.push_back(asset.path.absoluteDiskPath);
+            shader.sizeDisk += asset.sizeDisk;
+            shader.sizeVFS += asset.sizeVFS;
+            if (component.suffix == ".frag.bgsl") {
+                shader.path.absoluteDiskPath = asset.path.absoluteDiskPath;
+                shader.path.pathInBundle     = asset.path.pathInBundle;
+                shader.path.bundlePath       = asset.path.bundlePath;
+            }
+        }
+    }
+    allAssets = std::move(displayAssets);
 
     // 4. Build the tree from the vfs. Project directories are added
     // explicitly so empty ones (like a new project's assets folder) show up.
@@ -313,7 +586,7 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
              it.increment(error)) {
             if (!it->is_directory(error)) continue;
             const auto relative = it->path().lexically_relative(root);
-            const auto text     = relative.generic_u8string();
+            const auto text     = relative.string();
             const auto parts = scl::path((rootName + "/" +
                                           std::string(text.begin(), text.end()))
                                              .c_str())
@@ -334,6 +607,43 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
             ensureDirectory(parts, parts.empty() ? 0 : parts.size() - 1);
 
         current->assets.push_back(std::move(asset));
+    }
+
+    const auto hideEmptyVarying = [&](auto&&          self,
+                                      AssetDirectory* directory) -> void {
+        for (auto& child : directory->children) self(self, child.get());
+        std::erase_if(directory->children, [](const auto& child) {
+            return child->name == "varying" && child->assets.empty() &&
+                   child->children.empty();
+        });
+    };
+    hideEmptyVarying(hideEmptyVarying, g_rootDirectory.get());
+
+    bool favoritesChanged = false;
+    for (auto& favorite : g_favorites) {
+        if (favorite.isDirectory) continue;
+        ShaderComponent component;
+        if (ParseShaderComponent(favorite.relativePath, component)) {
+            const std::string key =
+                component.directory + "/" + component.name + ".frag.bgsl";
+            if (shaders.find(key) != shaders.end() &&
+                favorite.relativePath != key) {
+                favorite.relativePath = key;
+                favoritesChanged      = true;
+            }
+        }
+        const auto* asset = FindAssetByDiskPath(favorite.relativePath);
+        if (asset && favorite.displayName != asset->displayName) {
+            favorite.displayName = asset->displayName;
+            favoritesChanged     = true;
+        }
+    }
+    if (favoritesChanged) {
+        std::unordered_set<std::string> paths;
+        std::erase_if(g_favorites, [&](const FavoriteEntry& favorite) {
+            return !paths.insert(favorite.relativePath).second;
+        });
+        if (g_onFavoritesChanged) g_onFavoritesChanged();
     }
 
     // Find project dir and set it as the current directory
@@ -364,11 +674,20 @@ void AssetWindow::_DestroyThumbnails(AssetDirectory* directory) {
 }
 
 void AssetWindow::RebuildTree() {
+    const std::string currentPath =
+        m_currentDirectory ? m_currentDirectory->relativePath : "";
     m_selectedAsset = nullptr;
     _DestroyThumbnails(g_rootDirectory.get());
     g_rootDirectory = std::make_unique<AssetDirectory>(AssetDirectory{
         .name = "Assets", .children = {}, .assets = {}, .parent = nullptr });
     BuildFileTree(m_projectRoot, m_projectName);
+    if (!currentPath.empty()) {
+        if (const auto* directory = FindDirectoryByRelativePath(currentPath)) {
+            m_currentDirectory = const_cast<AssetDirectory*>(directory);
+            m_directoryHistory = { m_currentDirectory };
+            m_historyIndex     = 0;
+        }
+    }
 }
 
 void AssetWindow::Shutdown() {
@@ -386,9 +705,10 @@ AssetWindow::GetDirectoryAbsolutePath(const AssetDirectory* directory) {
         .cstr();
 }
 
-void AssetWindow::RequestDelete(const std::string& absolutePath,
-                                bool               isDirectory,
-                                const std::string& label) {
+void AssetWindow::RequestDelete(const std::string&              absolutePath,
+                                bool                            isDirectory,
+                                const std::string&              label,
+                                const std::vector<std::string>& files) {
     if (absolutePath.empty()) {
         return;
     }
@@ -396,17 +716,21 @@ void AssetWindow::RequestDelete(const std::string& absolutePath,
     m_pendingDeleteIsDirectory = isDirectory;
     m_pendingDeletePath        = absolutePath;
     m_pendingDeleteLabel       = label;
+    m_pendingDeleteFiles       = files;
 }
 
-void AssetWindow::RequestDeleteConfirmation(const std::string& absolutePath,
-                                            bool               isDirectory,
-                                            const std::string& label) {
+void AssetWindow::RequestDeleteConfirmation(
+    const std::string&              absolutePath,
+    bool                            isDirectory,
+    const std::string&              label,
+    const std::vector<std::string>& files) {
     if (absolutePath.empty()) {
         return;
     }
     m_confirmDeleteIsDirectory = isDirectory;
     m_confirmDeletePath        = absolutePath;
     m_confirmDeleteLabel       = label;
+    m_confirmDeleteFiles       = files;
     m_openDeleteConfirmPopup   = true;
 }
 
@@ -421,12 +745,15 @@ void AssetWindow::DrawDeleteConfirmationPopup() {
         ImGui::Text("Are you sure you want to delete \"%s\"?\nThis cannot "
                     "be undone.",
                     m_confirmDeleteLabel.c_str());
+        if (!m_confirmDeleteFiles.empty())
+            ImGui::TextUnformatted("All shader source files will be deleted.");
         ImGui::Separator();
 
         if (ImGui::Button("Delete", ImVec2(120, 0))) {
             RequestDelete(m_confirmDeletePath,
                           m_confirmDeleteIsDirectory,
-                          m_confirmDeleteLabel);
+                          m_confirmDeleteLabel,
+                          m_confirmDeleteFiles);
             ImGui::CloseCurrentPopup();
         }
         ImGui::SetItemDefaultFocus();
@@ -439,28 +766,40 @@ void AssetWindow::DrawDeleteConfirmationPopup() {
 }
 
 void AssetWindow::ProcessPendingDeletion() {
-    std::error_code errorCode;
-    if (m_pendingDeleteIsDirectory) {
-        std::filesystem::remove_all(m_pendingDeletePath, errorCode);
+    std::string failedPath = m_pendingDeletePath;
+    if (!m_pendingDeleteFiles.empty()) {
+        for (const auto& file : m_pendingDeleteFiles) {
+            failedPath = file;
+            if (!std::filesystem::remove(std::filesystem::path(file))) {
+                Syngine::Logger::Info("Failed to delete " + failedPath, true);
+                break;
+            }
+        }
+    } else if (m_pendingDeleteIsDirectory) {
+        if (!std::filesystem::remove_all(m_pendingDeletePath)) {
+            Syngine::Logger::LogF(Syngine::LogLevel::ERR,
+                                  true,
+                                  "Failed to delete %s",
+                                  m_pendingDeletePath.c_str());
+        }
     } else {
-        std::filesystem::remove(m_pendingDeletePath, errorCode);
+        if (!std::filesystem::remove(m_pendingDeletePath)) {
+            Syngine::Logger::LogF(Syngine::LogLevel::ERR,
+                                  true,
+                                  "Failed to delete %s",
+                                  m_pendingDeletePath.c_str());
+        } else {
+            Syngine::Logger::Info("Deleted " + m_pendingDeleteLabel, true);
+            m_selectedAsset = nullptr;
+            RebuildTree();
+        }
     }
-
-    if (errorCode) {
-        Syngine::Logger::LogF(Syngine::LogLevel::ERR,
-                              true,
-                              "Failed to delete %s: %s",
-                              m_pendingDeletePath.c_str(),
-                              errorCode.message().c_str());
-    } else {
-        Syngine::Logger::Info("Deleted " + m_pendingDeleteLabel, true);
-        m_selectedAsset = nullptr;
-        RebuildTree();
-    }
+    RebuildTree();
 
     m_hasPendingDeletion = false;
     m_pendingDeletePath.clear();
     m_pendingDeleteLabel.clear();
+    m_pendingDeleteFiles.clear();
 }
 
 void AssetWindow::ShowInFileBrowser(const std::string& absolutePath) {
@@ -493,32 +832,497 @@ void AssetWindow::ShowInFileBrowser(const std::string& absolutePath) {
 #endif
 }
 
-void AssetWindow::CreateNewAsset(const char*           assetKind,
-                                 const AssetDirectory* targetDirectory,
-                                 const std::string&    assetName) {
-    Syngine::Logger::Info("TODO: create new " + std::string(assetKind) +
-                              " in " +
-                              GetDirectoryAbsolutePath(targetDirectory),
-                          true);
-    if (assetKind == std::string("Folder")) {
-        scl::path dirPath(
-            (GetDirectoryAbsolutePath(targetDirectory) + "/" + assetName));
+void AssetWindow::RequestAssetAction(AssetAction        action,
+                                     const std::string& path,
+                                     const std::string& name,
+                                     const std::string& relativePath,
+                                     bool               isDirectory) {
+    m_assetAction        = action;
+    m_actionPath         = path;
+    m_actionRelativePath = relativePath;
+    m_actionIsDirectory  = isDirectory;
+    m_actionError.clear();
+    m_actionName    = name;
+    m_openNamePopup = action != AssetAction::Folder;
+    if (action == AssetAction::Material) {
+        m_availableShaders.clear();
+        CollectShaders(g_rootDirectory.get(), m_availableShaders);
+        std::sort(m_availableShaders.begin(), m_availableShaders.end());
+        m_availableShaders.erase(
+            std::unique(m_availableShaders.begin(), m_availableShaders.end()),
+            m_availableShaders.end());
+        const auto defaultShader = std::find(m_availableShaders.begin(),
+                                             m_availableShaders.end(),
+                                             "default_pbr");
+        m_actionShader =
+            defaultShader != m_availableShaders.end() ? *defaultShader
+            : m_availableShaders.empty()              ? ""
+                                         : m_availableShaders.front();
     }
+}
+
+void AssetWindow::RequestMaterialInstance(const AssetInfo& material) {
+    const std::filesystem::path directory =
+        material.source == AssetSource::GAME
+            ? std::filesystem::path(material.path.absoluteDiskPath)
+                  .parent_path()
+            : std::filesystem::path(m_projectRoot.cstr()) / "assets";
+    RequestAssetAction(AssetAction::MaterialInstance,
+                       PathText(directory),
+                       material.displayName + " Instance");
+    m_actionMasterMaterial = material.path.absoluteDiskPath;
+}
+
+bool AssetWindow::ProcessAssetAction() {
+    namespace fs    = std::filesystem;
+    const auto fail = [](const std::string& message) {
+        m_actionError = message;
+        Syngine::Logger::Error(message);
+        return false;
+    };
+
+    const std::string name = m_actionName;
+    if (!ValidAssetName(name))
+        return fail("Enter a valid file or folder name.");
+
+    const fs::path  source = fs::path(m_actionPath);
+    std::error_code ec;
+    if (m_assetAction == AssetAction::RenameShader) {
+        ShaderComponent original;
+        if (m_actionShaderFiles.empty() ||
+            !ParseShaderComponent(m_actionShaderFiles.front(), original))
+            return fail("Cannot identify the shader source files.");
+        if (name == original.name) return true;
+
+        const fs::path directory = fs::path(original.directory);
+        std::vector<std::pair<fs::path, fs::path>> renames;
+        for (const auto& file : m_actionShaderFiles) {
+            ShaderComponent component;
+            if (!ParseShaderComponent(file, component) ||
+                component.directory != original.directory ||
+                component.name != original.name)
+                return fail("The shader source files do not match.");
+            const fs::path oldPath = fs::path(file);
+            renames.push_back(
+                { oldPath,
+                  oldPath.parent_path() / fs::path(name + component.suffix) });
+        }
+
+        for (const char* suffix :
+             { ".frag.bgsl", ".vert.bgsl", ".vary.bgsl" }) {
+            const fs::path parent = std::strcmp(suffix, ".vary.bgsl") == 0
+                                        ? directory / "varying"
+                                        : directory;
+            const fs::path target = parent / fs::path(name + suffix);
+            const auto     status = fs::symlink_status(target, ec);
+            if (ec == std::errc::no_such_file_or_directory) {
+                ec.clear();
+                continue;
+            }
+            if (ec)
+                return fail("Cannot check shader destination: " + ec.message());
+            if (!fs::exists(status)) continue;
+            bool sameFile = false;
+#ifdef _WIN32
+            std::string oldName = original.name;
+            std::string newName = name;
+            const auto  lower   = [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            };
+            std::transform(
+                oldName.begin(), oldName.end(), oldName.begin(), lower);
+            std::transform(
+                newName.begin(), newName.end(), newName.begin(), lower);
+            if (oldName == newName && !fs::is_symlink(status)) {
+                for (const auto& [oldPath, newPath] : renames) {
+                    if (newPath == target &&
+                        fs::equivalent(oldPath, target, ec)) {
+                        sameFile = true;
+                        break;
+                    }
+                    if (ec)
+                        return fail("Cannot check shader destination: " +
+                                    ec.message());
+                }
+            }
+#endif
+            if (!sameFile)
+                return fail("A shader file with that name already exists.");
+        }
+        size_t renamed = 0;
+        for (; renamed < renames.size(); ++renamed) {
+            fs::rename(renames[renamed].first, renames[renamed].second, ec);
+            if (ec) {
+                const std::string error = ec.message();
+                while (renamed > 0) {
+                    --renamed;
+                    std::error_code rollbackError;
+                    fs::rename(renames[renamed].second,
+                               renames[renamed].first,
+                               rollbackError);
+                    if (rollbackError)
+                        Syngine::Logger::Error(
+                            "Could not restore shader file " +
+                            PathText(renames[renamed].first) + ": " +
+                            rollbackError.message());
+                }
+                RebuildTree();
+                return fail("Cannot rename shader: " + error);
+            }
+        }
+        const size_t      separator = m_actionRelativePath.find_last_of("/\\");
+        const std::string newRelative =
+            (separator == std::string::npos
+                 ? ""
+                 : m_actionRelativePath.substr(0, separator + 1)) +
+            name + ".frag.bgsl";
+        bool favoritesChanged = false;
+        for (auto& favorite : g_favorites) {
+            if (favorite.relativePath == m_actionRelativePath) {
+                favorite.relativePath = newRelative;
+                favorite.displayName  = name;
+                favoritesChanged      = true;
+            }
+        }
+        if (favoritesChanged && g_onFavoritesChanged) g_onFavoritesChanged();
+        RebuildTree();
+        return true;
+    }
+    if (m_assetAction == AssetAction::Rename) {
+        const std::string filename =
+            name + (m_actionIsDirectory ? "" : PathText(source.extension()));
+        const fs::path destination = source.parent_path() / fs::path(filename);
+        if (source == destination) return true;
+        const bool destinationExists = fs::exists(destination, ec);
+        if (ec) return fail("Cannot check destination: " + ec.message());
+        if (destinationExists) {
+#ifdef _WIN32
+            std::string oldName = PathText(source.filename());
+            std::string newName = filename;
+            const auto  lower   = [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            };
+            std::transform(
+                oldName.begin(), oldName.end(), oldName.begin(), lower);
+            std::transform(
+                newName.begin(), newName.end(), newName.begin(), lower);
+            if (oldName != newName ||
+                !fs::equivalent(source, destination, ec) || ec)
+#endif
+                return fail(ec ? "Cannot check destination: " + ec.message()
+                               : "An item with that name already exists.");
+        }
+        fs::rename(source, destination, ec);
+        if (ec) return fail("Cannot rename item: " + ec.message());
+
+        const size_t      separator = m_actionRelativePath.find_last_of("/\\");
+        const std::string newRelative =
+            (separator == std::string::npos
+                 ? ""
+                 : m_actionRelativePath.substr(0, separator + 1)) +
+            filename;
+
+        // rename mightve affected favorites and current directory paths,
+        // update them accordingly
+        bool favoritesChanged = false;
+        for (auto& favorite : g_favorites) {
+            const auto& old = m_actionRelativePath;
+            if (favorite.relativePath == old ||
+                (m_actionIsDirectory &&
+                 favorite.relativePath.size() > old.size() &&
+                 favorite.relativePath.compare(0, old.size(), old) == 0 &&
+                 favorite.relativePath[old.size()] == '/')) {
+                if (favorite.relativePath == old) favorite.displayName = name;
+                favorite.relativePath =
+                    newRelative + favorite.relativePath.substr(old.size());
+                favoritesChanged = true;
+            }
+        }
+
+        if (favoritesChanged && g_onFavoritesChanged) g_onFavoritesChanged();
+        std::string currentPath =
+            m_currentDirectory ? m_currentDirectory->relativePath : "";
+        if (m_actionIsDirectory &&
+            (currentPath == m_actionRelativePath ||
+             (currentPath.size() > m_actionRelativePath.size() &&
+              currentPath.compare(
+                  0, m_actionRelativePath.size(), m_actionRelativePath) == 0 &&
+              currentPath[m_actionRelativePath.size()] == '/')))
+            currentPath =
+                newRelative + currentPath.substr(m_actionRelativePath.size());
+        if (g_onPathRenamed)
+            g_onPathRenamed(m_actionPath, PathText(destination));
+
+        // Rebuild the asset tree and restore the current directory if it
+        // still exists.
+        RebuildTree();
+        if (const auto* directory = FindDirectoryByRelativePath(currentPath)) {
+            m_currentDirectory = const_cast<AssetDirectory*>(directory);
+            m_directoryHistory = { m_currentDirectory };
+            m_historyIndex     = 0;
+        }
+        return true;
+    }
+
+    // Create a new folder or scene if it doesn't already exist, handling
+    // naming conflicts.
+    fs::path destination = source / fs::path(name);
+    std::vector<std::pair<std::string, bool>> createdPaths;
+    if (m_assetAction == AssetAction::Folder) {
+        for (unsigned int suffix = 1; fs::exists(destination, ec) && !ec;
+             ++suffix) {
+            destination =
+                source / fs::path(name + " " + std::to_string(suffix));
+        }
+
+        if (ec) return fail("Cannot check folder: " + ec.message());
+
+        const scl::path folder(PathText(destination));
+        if (!scl::path::mkdir(folder) || !fs::is_directory(destination, ec) ||
+            ec) {
+            return fail("Cannot create folder: " + PathText(destination));
+        }
+        createdPaths.push_back({ PathText(destination), true });
+
+    } else if (m_assetAction == AssetAction::Scene) {
+        if (destination.extension() != ".scene") destination += ".scene";
+        if (fs::exists(destination, ec) || ec)
+            return fail(ec ? "Cannot check scene: " + ec.message()
+                           : "A scene with that name already exists.");
+        if (!g_onCreateScene) return fail("Scene creation is unavailable.");
+        g_onCreateScene(PathText(destination));
+        return true;
+
+    } else {
+        // Create file
+        std::vector<std::pair<fs::path, std::string>> files;
+        fs::path                                      createdVarying;
+        if (m_assetAction == AssetAction::Shader) {
+            const fs::path varying = source / "varying";
+            if (fs::exists(varying, ec)) {
+                if (!fs::is_directory(varying, ec) || ec)
+                    return fail("The varying path is not a directory.");
+            } else {
+                if (ec)
+                    return fail("Cannot check varying folder: " + ec.message());
+                const scl::path folder(PathText(varying));
+                if (!scl::path::mkdir(folder) ||
+                    !fs::is_directory(varying, ec) || ec)
+                    return fail("Cannot create varying folder: " +
+                                PathText(varying));
+                createdVarying = varying;
+            }
+            files = { { source / fs::path(name + ".frag.bgsl"),
+                        "#include <bgfx_shader.sh>\n\nvoid main() {\n"
+                        "    gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0);\n}\n" },
+                      { source / fs::path(name + ".vert.bgsl"),
+                        "$input a_position\n#include <bgfx_shader.sh>\n\n"
+                        "void main() {\n"
+                        "    gl_Position = mul(u_modelViewProj, "
+                        "vec4(a_position, 1.0));\n}\n" },
+                      { varying / fs::path(name + ".vary.bgsl"),
+                        "vec3 a_position : POSITION;\n" } };
+        } else if (m_assetAction == AssetAction::MaterialInstance) {
+            if (destination.extension() != ".matinst")
+                destination += ".matinst";
+            if (fs::exists(destination, ec) || ec)
+                return fail(ec ? "Cannot check material instance: " +
+                                     ec.message()
+                               : "A material instance with that name already "
+                                 "exists.");
+            const fs::path master = fs::absolute(m_actionMasterMaterial, ec);
+            if (ec)
+                return fail("Cannot resolve master material: " + ec.message());
+            if (!fs::is_regular_file(master, ec) || ec)
+                return fail(ec ? "Cannot read master material: " + ec.message()
+                               : "The master material no longer exists.");
+            scl::xml::XmlDocument masterDocument;
+            if (!masterDocument.load_file(PathText(master).c_str()) ||
+                masterDocument.tag() != "Material" ||
+                !masterDocument.find_attr("Version") ||
+                masterDocument.find_attr("Version")->data() != "1.0")
+                return fail("The master material is invalid or unsupported.");
+            const fs::path instanceDir = fs::absolute(source, ec);
+            if (ec)
+                return fail("Cannot resolve instance directory: " +
+                            ec.message());
+            const fs::path relativeMaster =
+                master.lexically_relative(instanceDir);
+            if (relativeMaster.empty())
+                return fail(
+                    "Cannot make a relative path to the master material.");
+            MaterialInstanceAsset instance;
+            instance.master = relativeMaster.generic_string();
+            scl::stream output;
+            if (!instance.Write(output))
+                return fail("Cannot serialize material instance.");
+            files.push_back(
+                { destination,
+                  std::string(static_cast<const char*>(output.data()),
+                              static_cast<size_t>(output.tell())) });
+        } else if (m_assetAction == AssetAction::Material) {
+            if (m_actionShader.empty())
+                return fail("No shaders are available for this material.");
+            if (destination.extension() != ".mat") destination += ".mat";
+            const std::string materialName = PathText(destination.stem());
+            scl::stream       output;
+            if (Syngine::ShaderManager::GetIfReady(m_actionShader)) {
+                if (!Syngine::MaterialManager::SerializeNewMaterial(
+                        materialName, m_actionShader, output))
+                    return fail(
+                        "Cannot create material; check the log for details.");
+            } else {
+                std::string                     error;
+                Syngine::ShaderMaterialMetadata metadata;
+                if (!LoadShaderMetadata(m_actionShader, metadata, error, true))
+                    return fail(error + ". Check the log for details.");
+                if (!Syngine::MaterialManager::SerializeNewMaterialForEditor(
+                        materialName, m_actionShader, metadata, output))
+                    return fail(
+                        "Cannot create material; check the log for details.");
+            }
+            files.push_back(
+                { destination,
+                  std::string(static_cast<const char*>(output.data()),
+                              static_cast<size_t>(output.tell())) });
+        } else {
+            const char* extension =
+                m_assetAction == AssetAction::Header           ? ".hpp"
+                : m_assetAction == AssetAction::Implementation ? ".cpp"
+                : m_assetAction == AssetAction::Lua            ? ".lua"
+                                                               : ".inl";
+            if (destination.extension() != extension) destination += extension;
+            files.push_back({ destination, "" });
+        }
+        std::vector<std::string> created;
+        for (const auto& [path, contents] : files) {
+            std::string error;
+            if (!WriteNewFile(PathText(path), contents.c_str(), error)) {
+                for (const auto& file : created) {
+                    if (!SDL_RemovePath(file.c_str()))
+                        Syngine::Logger::Error("Could not remove " + file +
+                                               ": " + SDL_GetError());
+                }
+                if (!createdVarying.empty() &&
+                    !SDL_RemovePath(PathText(createdVarying).c_str()))
+                    Syngine::Logger::Error("Could not remove varying folder: " +
+                                           std::string(SDL_GetError()));
+                return fail(error);
+            }
+            created.push_back(PathText(path));
+        }
+        if (!createdVarying.empty())
+            createdPaths.push_back({ PathText(createdVarying), true });
+        for (const auto& file : created)
+            createdPaths.push_back({ file, false });
+    }
+    if (!History::RecordAssetCreation(createdPaths))
+        return fail(
+            "The asset was created, but could not be added to history.");
     RebuildTree();
+    if (m_assetAction == AssetAction::MaterialInstance) {
+        const auto selectCreated = [&](auto&&          self,
+                                       AssetDirectory* directory) -> bool {
+            for (auto& asset : directory->assets) {
+                if (fs::path(asset.path.absoluteDiskPath).lexically_normal() ==
+                    destination.lexically_normal()) {
+                    SetCurrentShownDirectory(directory);
+                    m_selectedAsset = &asset;
+                    return true;
+                }
+            }
+            for (auto& child : directory->children) {
+                if (self(self, child.get())) return true;
+            }
+            return false;
+        };
+        if (!selectCreated(selectCreated, g_rootDirectory.get()))
+            Syngine::Logger::Warn(
+                "Created material instance is not in the asset tree: " +
+                PathText(destination));
+    }
+    return true;
+}
+
+void AssetWindow::DrawAssetNamePopup() {
+    if (m_assetAction == AssetAction::Folder) {
+        if (!ProcessAssetAction()) {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                                     "Create folder",
+                                     m_actionError.c_str(),
+                                     Syngine::Window::_GetSDLWindow());
+        }
+        m_assetAction = AssetAction::None;
+    }
+    if (m_openNamePopup) {
+        ImGui::OpenPopup("Asset name");
+        m_openNamePopup = false;
+    }
+    if (ImGui::BeginPopupModal(
+            "Asset name", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        std::vector<char> buf(std::max<size_t>(128, m_actionName.size() + 1),
+                              '\0');
+        std::copy(m_actionName.begin(), m_actionName.end(), buf.begin());
+        if (ImGui::InputText("Name", buf.data(), buf.size()))
+            m_actionName = buf.data();
+        if (m_assetAction == AssetAction::Material) {
+            if (ImGui::BeginCombo("Shader",
+                                  m_actionShader.empty()
+                                      ? "No shaders found"
+                                      : m_actionShader.c_str())) {
+                for (const auto& shader : m_availableShaders) {
+                    const bool selected = shader == m_actionShader;
+                    if (ImGui::Selectable(shader.c_str(), selected))
+                        m_actionShader = shader;
+                    if (selected) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+        }
+        if (!m_actionError.empty())
+            ImGui::TextWrapped("%s", m_actionError.c_str());
+        if (ImGui::Button(m_assetAction == AssetAction::Rename ||
+                                  m_assetAction == AssetAction::RenameShader
+                              ? "Rename"
+                              : "Create") &&
+            ProcessAssetAction()) {
+            m_assetAction = AssetAction::None;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            m_assetAction = AssetAction::None;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void AssetWindow::DrawNewAssetMenuItems(const AssetDirectory* targetDirectory) {
+    const std::string directory = GetDirectoryAbsolutePath(targetDirectory);
     if (ImGui::MenuItem("Folder")) {
-        CreateNewAsset("Folder", targetDirectory, "New Folder");
+        RequestAssetAction(AssetAction::Folder, directory, "New Folder");
     }
     if (ImGui::MenuItem("Shader")) {
-        CreateNewAsset("Shader", targetDirectory, "New Shader");
+        RequestAssetAction(AssetAction::Shader, directory, "NewShader");
+    }
+    if (ImGui::MenuItem("Material")) {
+        RequestAssetAction(AssetAction::Material, directory, "New Material");
     }
     if (ImGui::MenuItem("Scene")) {
-        CreateNewAsset("Scene", targetDirectory, "New Scene");
+        RequestAssetAction(AssetAction::Scene, directory, "New Scene");
     }
-    if (ImGui::MenuItem("Prefab")) {
-        CreateNewAsset("Prefab", targetDirectory, "New Prefab");
+    if (ImGui::BeginMenu("Script")) {
+        if (ImGui::MenuItem("C++ Header"))
+            RequestAssetAction(AssetAction::Header, directory, "New Script");
+        if (ImGui::MenuItem("C++ Impl"))
+            RequestAssetAction(
+                AssetAction::Implementation, directory, "New Script");
+        if (ImGui::MenuItem("C++ Inline"))
+            RequestAssetAction(AssetAction::Inline, directory, "New Script");
+        if (ImGui::MenuItem("Lua"))
+            RequestAssetAction(AssetAction::Lua, directory, "New Script");
+        ImGui::EndMenu();
     }
 }
 
@@ -548,6 +1352,8 @@ void AssetWindow::DrawAsset(const AssetInfo&      asset,
     if (sameLine) {
         ImGui::SameLine();
     }
+    ImGui::PushID(asset.isDirectory ? targetDir->relativePath.c_str()
+                                    : asset.path.diskPath.c_str());
 
     // Hover/press state must be known before BeginChild so the tile's
     // background color can react to it.
@@ -577,7 +1383,10 @@ void AssetWindow::DrawAsset(const AssetInfo&      asset,
 
     if (ImGui::IsWindowHovered() &&
         ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-        SetCurrentShownDirectory(targetDir);
+        if (asset.isDirectory)
+            SetCurrentShownDirectory(targetDir);
+        else if (asset.type != AssetType::SHADER && g_onOpenAsset)
+            g_onOpenAsset(asset);
     }
 
     if (!asset.isDirectory && ImGui::IsWindowHovered() &&
@@ -615,6 +1424,12 @@ void AssetWindow::DrawAsset(const AssetInfo&      asset,
     const std::string contextMenuId = "AssetContextMenu##" + asset.displayName;
     if (ImGui::BeginPopupContextItem(contextMenuId.c_str())) {
         if (asset.isDirectory) {
+            if (ImGui::MenuItem("Rename"))
+                RequestAssetAction(AssetAction::Rename,
+                                   GetDirectoryAbsolutePath(targetDir),
+                                   targetDir->name,
+                                   targetDir->relativePath,
+                                   true);
             if (ImGui::MenuItem(IsFavorited(targetDir->relativePath)
                                     ? "Remove from Favorites"
                                     : "Add to Favorites")) {
@@ -628,14 +1443,47 @@ void AssetWindow::DrawAsset(const AssetInfo&      asset,
                 ShowInFileBrowser(GetDirectoryAbsolutePath(targetDir));
             }
         } else {
+            if (asset.type == AssetType::SHADER && !asset.shaderFiles.empty()) {
+                if (ImGui::BeginMenu("Open")) {
+                    for (const auto& [label, suffix] :
+                         { std::pair{ "Vertex", ".vert.bgsl" },
+                           std::pair{ "Fragment", ".frag.bgsl" },
+                           std::pair{ "Varying", ".vary.bgsl" } }) {
+                        const auto* file = asset.FindShaderFile(suffix);
+                        if (ImGui::MenuItem(label,
+                                            nullptr,
+                                            false,
+                                            file && g_onOpenTextFile))
+                            g_onOpenTextFile(*file);
+                    }
+                    ImGui::EndMenu();
+                }
+            } else if (ImGui::MenuItem("Open",
+                                       nullptr,
+                                       false,
+                                       static_cast<bool>(g_onOpenAsset))) {
+                g_onOpenAsset(asset);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Rename")) {
+                RequestAssetAction(asset.shaderFiles.empty()
+                                       ? AssetAction::Rename
+                                       : AssetAction::RenameShader,
+                                   asset.path.absoluteDiskPath,
+                                   asset.displayName,
+                                   asset.path.diskPath);
+                m_actionShaderFiles = asset.shaderFiles;
+            }
             if (ImGui::MenuItem(IsFavorited(asset.path.diskPath)
                                     ? "Remove from Favorites"
                                     : "Add to Favorites")) {
                 ToggleFavorite(asset.path.diskPath, asset.displayName, false);
             }
             if (ImGui::MenuItem("Delete")) {
-                RequestDeleteConfirmation(
-                    asset.path.absoluteDiskPath, false, asset.displayName);
+                RequestDeleteConfirmation(asset.path.absoluteDiskPath,
+                                          false,
+                                          asset.displayName,
+                                          asset.shaderFiles);
             }
             if (ImGui::MenuItem("Show in File Browser")) {
                 ShowInFileBrowser(asset.path.absoluteDiskPath);
@@ -644,14 +1492,21 @@ void AssetWindow::DrawAsset(const AssetInfo&      asset,
 
         ImGui::Separator();
         if (ImGui::BeginMenu("New Asset")) {
+            const size_t separator = asset.path.diskPath.find_last_of("/\\");
             const AssetDirectory* newAssetTarget =
-                asset.isDirectory ? targetDir : m_currentDirectory;
+                asset.isDirectory ? targetDir
+                : separator == std::string::npos
+                    ? m_currentDirectory
+                    : FindDirectoryByRelativePath(
+                          asset.path.diskPath.substr(0, separator));
+            if (!newAssetTarget) newAssetTarget = m_currentDirectory;
             DrawNewAssetMenuItems(newAssetTarget);
             ImGui::EndMenu();
         }
 
         ImGui::EndPopup();
     }
+    ImGui::PopID();
 }
 
 void AssetWindow::DrawAssetTree(const char* searchText) {
@@ -677,6 +1532,7 @@ void AssetWindow::DrawAssetTree(const char* searchText) {
     }
 
     DrawDeleteConfirmationPopup();
+    DrawAssetNamePopup();
 }
 
 void AssetWindow::DrawAssetDirectory(const AssetDirectory* directory,
@@ -723,7 +1579,12 @@ void AssetWindow::DrawAssetSearchResults(const AssetDirectory* directory,
     }
 
     for (const auto& asset : directory->assets) {
-        if (!ContainsInsensitive(asset.displayName, searchText)) {
+        if (!ContainsInsensitive(asset.displayName, searchText) &&
+            (!asset.shaderFiles.empty() ||
+             !ContainsInsensitive(
+                 PathText(
+                     std::filesystem::path(asset.path.diskPath).filename()),
+                 searchText))) {
             continue;
         }
         DrawAsset(asset, nullptr, assetIndex++ % columns != 0);
@@ -849,22 +1710,7 @@ AssetWindow::TryGenerateThumbnail(scl::path bundle, scl::string pathInBundle) {
     }
     return thumbnail;
 #else
-    SDL_IOStream* rw = SDL_IOFromFile(pathInBundle.cstr(), "rb");
-    if (!rw) {
-        Syngine::Logger::LogF(Syngine::LogLevel::INFO,
-                              false,
-                              "Failed to open file: %s",
-                              pathInBundle.cstr());
-        return BGFX_INVALID_HANDLE;
-    }
-
-    Sint64               size = SDL_GetIOSize(rw);
-    std::vector<uint8_t> data(size);
-    SDL_ReadIO(rw, data.data(), size);
-    SDL_CloseIO(rw);
-
-    return Syngine::LoadTextureFromMemory(
-        data.data(), static_cast<size_t>(size), pathInBundle.cstr());
+    return Syngine::LoadTextureFromFile(pathInBundle.cstr());
 #endif
 }
 

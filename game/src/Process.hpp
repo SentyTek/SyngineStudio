@@ -9,6 +9,7 @@
 #include <string>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "../lib/tpl/process.hpp"
 
@@ -17,6 +18,7 @@ class Process {
     std::unique_ptr<TinyProcessLib::Process> m_process;
     std::string                              m_output;
     mutable std::mutex                       m_outputMutex;
+    mutable std::optional<int>               m_exitCode;
 
   public:
     ~Process();

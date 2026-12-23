@@ -27,15 +27,17 @@ namespace SynEditor {
 
 #define ASSET_SOURCE_TO_STRING(x) ((x) == AssetSource::GAME ? "GAME" : "ENGINE")
 #define ASSET_TYPE_TO_STRING(x)                                                \
-    ((x) == AssetType::TEXTURE     ? "TEXTURE"                                 \
-     : (x) == AssetType::MODEL     ? "MODEL"                                   \
-     : (x) == AssetType::SOUND     ? "SOUND"                                   \
-     : (x) == AssetType::SCRIPT    ? "SCRIPT"                                  \
-     : (x) == AssetType::SHADER    ? "SHADER"                                  \
-     : (x) == AssetType::ANIMATION ? "ANIMATION"                               \
-     : (x) == AssetType::PREFAB    ? "PREFAB"                                  \
-     : (x) == AssetType::SCENE     ? "SCENE"                                   \
-                                   : "UNKNOWN")
+    ((x) == AssetType::TEXTURE             ? "TEXTURE"                         \
+     : (x) == AssetType::MODEL             ? "MODEL"                           \
+     : (x) == AssetType::SOUND             ? "SOUND"                           \
+     : (x) == AssetType::SCRIPT            ? "SCRIPT"                          \
+     : (x) == AssetType::SHADER            ? "SHADER"                          \
+     : (x) == AssetType::MATERIAL          ? "MATERIAL"                        \
+     : (x) == AssetType::MATERIAL_INSTANCE ? "MATERIAL INSTANCE"               \
+     : (x) == AssetType::ANIMATION         ? "ANIMATION"                       \
+     : (x) == AssetType::PREFAB            ? "PREFAB"                          \
+     : (x) == AssetType::SCENE             ? "SCENE"                           \
+                                           : "UNKNOWN")
 
 enum class AssetSource { GAME, ENGINE };
 
@@ -54,6 +56,8 @@ enum class AssetType {
     SOUND,
     SCRIPT,
     SHADER,
+    MATERIAL,
+    MATERIAL_INSTANCE,
     ANIMATION,
     PREFAB,
     SCENE,
@@ -68,9 +72,19 @@ struct AssetInfo {
     uint32_t    sizeDisk = 0;
     uint32_t    sizeVFS  = 0;
 
-    std::string         displayName;
-    bgfx::TextureHandle thumbnail   = BGFX_INVALID_HANDLE;
-    bool                isDirectory = false;
+    std::string              displayName;
+    bgfx::TextureHandle      thumbnail   = BGFX_INVALID_HANDLE;
+    bool                     isDirectory = false;
+    std::vector<std::string> shaderFiles;
+
+    const std::string* FindShaderFile(const char* suffix) const {
+        const auto it = std::find_if(shaderFiles.begin(),
+                                     shaderFiles.end(),
+                                     [suffix](const std::string& path) {
+                                         return path.ends_with(suffix);
+                                     });
+        return it == shaderFiles.end() ? nullptr : &*it;
+    }
 };
 
 struct AssetDirectory {
@@ -104,19 +118,54 @@ class AssetWindow {
 
     // Deletion is deferred until after the tree traversal for the frame
     // finishes, since the tile that requested it may be destroyed by a rebuild
-    inline static bool        m_hasPendingDeletion       = false;
-    inline static bool        m_pendingDeleteIsDirectory = false;
-    inline static std::string m_pendingDeletePath;
-    inline static std::string m_pendingDeleteLabel;
+    inline static bool                     m_hasPendingDeletion       = false;
+    inline static bool                     m_pendingDeleteIsDirectory = false;
+    inline static std::string              m_pendingDeletePath;
+    inline static std::string              m_pendingDeleteLabel;
+    inline static std::vector<std::string> m_pendingDeleteFiles;
 
     // Set by a tile's context menu, consumed once by DrawAssetTree to open
     // the confirmation modal outside of the context menu's own popup scope
-    inline static bool        m_openDeleteConfirmPopup   = false;
-    inline static bool        m_confirmDeleteIsDirectory = false;
-    inline static std::string m_confirmDeletePath;
-    inline static std::string m_confirmDeleteLabel;
+    inline static bool                     m_openDeleteConfirmPopup   = false;
+    inline static bool                     m_confirmDeleteIsDirectory = false;
+    inline static std::string              m_confirmDeletePath;
+    inline static std::string              m_confirmDeleteLabel;
+    inline static std::vector<std::string> m_confirmDeleteFiles;
+
+    enum class AssetAction {
+        None,
+        Folder,
+        Shader,
+        Material,
+        MaterialInstance,
+        Scene,
+        Header,
+        Implementation,
+        Lua,
+        Inline,
+        Rename,
+        RenameShader
+    };
+    inline static AssetAction              m_assetAction   = AssetAction::None;
+    inline static bool                     m_openNamePopup = false;
+    inline static std::string              m_actionPath;
+    inline static std::string              m_actionRelativePath;
+    inline static bool                     m_actionIsDirectory = false;
+    inline static std::string              m_actionName;
+    inline static std::string              m_actionError;
+    inline static std::vector<std::string> m_actionShaderFiles;
+    inline static std::vector<std::string> m_availableShaders;
+    inline static std::string              m_actionShader;
+    inline static std::string              m_actionMasterMaterial;
 
     static void _DestroyThumbnails(AssetDirectory* directory);
+    static void RequestAssetAction(AssetAction        action,
+                                   const std::string& path,
+                                   const std::string& name,
+                                   const std::string& relativePath = "",
+                                   bool               isDirectory  = false);
+    static void DrawAssetNamePopup();
+    static bool ProcessAssetAction();
 
   public:
     static std::unique_ptr<AssetDirectory> g_rootDirectory;
@@ -125,12 +174,24 @@ class AssetWindow {
     static uint32_t                        g_shownAssetsTotalSizeVFS;
     static std::vector<FavoriteEntry>      g_favorites;
     inline static std::function<void()>    g_onFavoritesChanged;
+    inline static std::function<void(const std::string&)> g_onCreateScene;
+    inline static std::function<void(const AssetInfo&)>   g_onOpenAsset;
+    inline static std::function<void(const std::string&)> g_onOpenTextFile;
+    inline static std::function<void(const std::string&, const std::string&)>
+        g_onPathRenamed;
 
     // the currently selected (non-directory) asset, empty if none
     inline static AssetInfo* m_selectedAsset = nullptr;
 
     static bool ContainsInsensitive(const std::string& text,
                                     const char*        searchText);
+
+    static bool LoadShaderMetadata(const std::string&               shaderName,
+                                   Syngine::ShaderMaterialMetadata& metadata,
+                                   std::string&                     error,
+                                   bool refresh = false);
+
+    static void RequestMaterialInstance(const AssetInfo& material);
 
     static void BuildFileTree(scl::path projectPath, std::string projectName);
 
@@ -144,25 +205,24 @@ class AssetWindow {
     static std::string
     GetDirectoryAbsolutePath(const AssetDirectory* directory);
 
-    static void RequestDelete(const std::string& absolutePath,
-                              bool               isDirectory,
-                              const std::string& label);
+    static void RequestDelete(const std::string&              absolutePath,
+                              bool                            isDirectory,
+                              const std::string&              label,
+                              const std::vector<std::string>& files = {});
 
     // Queues the confirmation modal to open; the actual deletion only happens
     // once the user confirms it.
-    static void RequestDeleteConfirmation(const std::string& absolutePath,
-                                          bool               isDirectory,
-                                          const std::string& label);
+    static void
+    RequestDeleteConfirmation(const std::string&              absolutePath,
+                              bool                            isDirectory,
+                              const std::string&              label,
+                              const std::vector<std::string>& files = {});
 
     static void DrawDeleteConfirmationPopup();
 
     static void ProcessPendingDeletion();
 
     static void ShowInFileBrowser(const std::string& absolutePath);
-
-    static void CreateNewAsset(const char*           assetKind,
-                               const AssetDirectory* targetDirectory,
-                               const std::string&    assetName);
 
     // Shared by both a tile's context menu and the content browser's
     // background context menu.

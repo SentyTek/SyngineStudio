@@ -39,6 +39,8 @@ class ProjectSelector {
     std::shared_ptr<DialogState> m_dialog;
     std::vector<ProjectEntry>    m_entries;
     std::string                  m_configPath;
+    std::string                  m_textEditor;
+    bool                         m_buildInReleaseMode = false;
     std::string                  m_folder;
     std::string                  m_selected;
     std::string                  m_pendingPath;
@@ -72,7 +74,11 @@ class ProjectSelector {
     const ProjectEntry* Selected() const;
     bool                SetLastScene(const std::string& path);
     bool                SetFavorites(std::vector<ProjectFavorite> favorites);
-    bool                RecordProjectClose();
+    const std::string&  GetTextEditor() const { return m_textEditor; }
+    bool                SetTextEditor(const std::string& path);
+    bool GetBuildInReleaseMode() const { return m_buildInReleaseMode; }
+    bool SetBuildInReleaseMode(bool buildInReleaseMode);
+    bool RecordProjectClose();
 };
 
 } // namespace SynEditor

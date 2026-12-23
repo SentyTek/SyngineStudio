@@ -80,12 +80,12 @@ class DefaultScene {
         scene.AddGameObject(mug);
         scene.AddGameObject(cube);
         scene.AddGameObject(*sun);
-        if (!Serializer::Scene::SaveToFile("default.xml", scene)) {
+        if (!Serializer::Scene::SaveToFile("default.scene", scene)) {
             Syngine::Logger::Error("Failed to save scene");
         }*/
 
         if (!SceneManager::Get().LoadScene("scenes/scenes.spk",
-                                           "default.xml")) {
+                                           "default.scene")) {
             Syngine::Logger::Error("Failed to load scene");
         }
     };

@@ -12,8 +12,12 @@
 #include <Syngine/Utils/UUID.h>
 
 #include <vector>
+#include <string>
+#include <utility>
 
-namespace Syngine { class IComponent; }
+namespace Syngine {
+class IComponent;
+}
 
 #define SYNINT_MAX_HISTORY 20
 
@@ -27,9 +31,10 @@ enum class HistoryActionType {
     AddComponent,
     RemoveComponent,
     UpdateComponent, // updating the various properties of an object. uses an
-                    // update-in-place approach replacing all the values each
-                    // time an update occurs
-    Group
+                     // update-in-place approach replacing all the values each
+                     // time an update occurs
+    Group,
+    AddAsset
 };
 
 struct HistoryObjectState {
@@ -52,27 +57,33 @@ struct HistoryAction {
     bool                            activeCamera = false;
     Syngine::UUID                   playerCameraOwnerId;
     std::vector<HistoryAction>      actions;
-    Syngine::UUID                   parentId; // Previous parent for UpdateParent.
+    Syngine::UUID     parentId; // Previous parent for UpdateParent.
+    std::string       assetPath;
+    std::vector<char> assetContents;
+    bool              assetDirectory = false;
 };
 
 class History {
     static std::vector<HistoryAction> m_Actions;
     static std::vector<HistoryAction> m_RedoActions;
 
-    static bool _Apply(HistoryAction& action, bool undo);
-    static bool _Prepare(HistoryAction& action);
+    static bool     _Apply(HistoryAction& action, bool undo);
+    static bool     _Prepare(HistoryAction& action);
     static uint64_t m_Revision;
 
   public:
     // Changes whenever the scene is edited, undone or redone. The history is
     // capped, so its size can't be used to detect unsaved changes.
     static uint64_t GetRevision() { return m_Revision; }
-    static void Undo();
-    static void Redo();
-    static bool AddAction(const HistoryAction& action);
-    static void AddActions(std::vector<HistoryAction> actions);
-    static Syngine::Serializer::DataNode CaptureComponent(
-        Syngine::IComponent& component);
+    static void     MarkSceneChanged();
+    static void     Undo();
+    static void     Redo();
+    static bool     AddAction(const HistoryAction& action);
+    static void     AddActions(std::vector<HistoryAction> actions);
+    static bool
+    RecordAssetCreation(const std::vector<std::pair<std::string, bool>>& paths);
+    static Syngine::Serializer::DataNode
+                CaptureComponent(Syngine::IComponent& component);
     static bool EqualState(const Syngine::Serializer::DataNode& a,
                            const Syngine::Serializer::DataNode& b);
     static void Clear();
