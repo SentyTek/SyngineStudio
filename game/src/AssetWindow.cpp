@@ -150,7 +150,7 @@ bool AssetWindow::LoadShaderMetadata(const std::string& shaderName,
     const AssetInfo* found     = nullptr;
     bool             ambiguous = false;
     const auto       find      = [&](auto&&                self,
-                                     const AssetDirectory* directory) -> void {
+                          const AssetDirectory* directory) -> void {
         if (!directory) return;
         for (const auto& asset : directory->assets) {
             if (asset.type != AssetType::SHADER ||
@@ -230,7 +230,7 @@ bool AssetWindow::LoadShaderMetadata(const std::string& shaderName,
             quote("--output=" + PathText(tempDir)),
         m_projectRoot.cstr());
 #else
-    process.Start(quote(m_projectRoot + "/build/" +
+    process.Start(quote(m_projectRoot.cstr() + std::string("/build/") +
                         (UI::GetProjects()->GetBuildInReleaseMode() ? "Release"
                                                                     : "Debug") +
                         "/tools/syntools") +
@@ -467,12 +467,12 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
                     : AssetType::UNKNOWN;
             const std::string stem =
                 PathText(std::filesystem::path(fileName).stem());
-            const bool isGame   = projectFile != projectAssets.end() ||
-                                  gameFile != gameFiles.end();
-            scl::path  diskFile = projectFile != projectAssets.end()
-                                      ? *projectFile
-                                  : gameFile != gameFiles.end() ? *gameFile
-                                                                : *engineFile;
+            const bool isGame = projectFile != projectAssets.end() ||
+                                gameFile != gameFiles.end();
+            scl::path         diskFile = projectFile != projectAssets.end()
+                                             ? *projectFile
+                                         : gameFile != gameFiles.end() ? *gameFile
+                                                                       : *engineFile;
             const std::string absoluteDiskPath = diskFile.cstr();
 
             // Tree paths are rooted at the project folder's name, which is
@@ -587,7 +587,7 @@ void AssetWindow::BuildFileTree(scl::path   projectPath,
             if (!it->is_directory(error)) continue;
             const auto relative = it->path().lexically_relative(root);
             const auto text     = relative.string();
-            const auto parts = scl::path((rootName + "/" +
+            const auto parts    = scl::path((rootName + "/" +
                                           std::string(text.begin(), text.end()))
                                              .c_str())
                                    .split();

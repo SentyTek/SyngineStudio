@@ -19,7 +19,6 @@
 #include "Syngine/Utils/Serializer.h"
 
 #include <imgui/imgui.h>
-#include <mmeapi.h>
 #include <stb_image.h>
 
 #ifdef _WIN32
@@ -39,6 +38,8 @@ std::string BackgroundActivities::g_loadingText    = "Starting";
 std::string BackgroundActivities::g_subtitleText   = "";
 int         BackgroundActivities::MAX_POPUP_HEIGHT = 800;
 bool        BackgroundActivities::g_buildJustTools = false;
+std::string BackgroundActivities::m_lastLine;
+std::string BackgroundActivities::m_lastLineOld;
 
 SDL_Window*     BackgroundActivities::g_startupWindow   = nullptr;
 SDL_Renderer*   BackgroundActivities::g_startupRenderer = nullptr;
@@ -232,6 +233,17 @@ bool BackgroundActivities::UpdateProjectBuild() {
         }
         FinishBuild();
     }
+
+    // write to log to help debug errors
+    if (!g_projectProcess.Output().empty()) {
+        m_lastLine = g_projectProcess.Output().substr(
+            g_projectProcess.Output().find_last_of("\n") + 1);
+    }
+    if (m_lastLine != m_lastLineOld) {
+        Syngine::Logger::LogF(
+            Syngine::LogLevel::INFO, false, "%s", m_lastLine.c_str());
+    }
+    m_lastLineOld = m_lastLine;
     return projectBuildState != 0;
 }
 

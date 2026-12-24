@@ -13,6 +13,7 @@
 
 #include "Background.h"
 #include "Process.hpp"
+#include "Syngine/Utils/Serializer.h"
 
 #include <SDL3/SDL.h>
 #include <imgui/imgui.h>
@@ -30,6 +31,53 @@
 namespace SynEditor {
 
 namespace {
+
+// Helper function you can place in a utility header
+inline bool _formatTimeToLocal(std::string_view iso, std::string& out) {
+    // Validates basic "YYYY-MM-DDTHH:MM:SSZ" structure
+    if (iso.size() != 20 || iso[4] != '-' || iso[7] != '-' || iso[10] != 'T' ||
+        iso[13] != ':' || iso[16] != ':' || iso[19] != 'Z') {
+        return false;
+    }
+
+    auto d2 = [](const char* p) { return (p[0] - '0') * 10 + (p[1] - '0'); };
+    auto d4 = [](const char* p) {
+        return (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 +
+               (p[3] - '0');
+    };
+
+    const char* p = iso.data();
+    using namespace std::chrono;
+
+    year_month_day ymd{ year{ d4(p) },
+                        month{ static_cast<unsigned>(d2(p + 5)) },
+                        day{ static_cast<unsigned>(d2(p + 8)) } };
+    if (!ymd.ok()) return false;
+
+    int h = d2(p + 11), m = d2(p + 14), s = d2(p + 17);
+    if (h > 23 || m > 59 || s > 59) return false;
+
+    sys_seconds timestamp =
+        sys_days{ ymd } + hours{ h } + minutes{ m } + seconds{ s };
+    std::time_t tt = system_clock::to_time_t(timestamp);
+
+    std::tm local_tm{};
+#if defined(_WIN32)
+    if (localtime_s(&local_tm, &tt) != 0) return false;
+#else
+    if (localtime_r(&tt, &local_tm) == nullptr) return false;
+#endif
+
+    char buf[32];
+    if (std::strftime(buf, sizeof(buf), "%Y-%m-%d %I:%M:%S %p", &local_tm) ==
+        0) {
+        return false;
+    }
+
+    out.assign(buf);
+    return true;
+}
+
 std::string PathText(const std::filesystem::path& path) {
     const auto text = path.string();
     return std::string(text.begin(), text.end());
@@ -452,6 +500,23 @@ bool ProjectSelector::FinishProjectCreation() {
                   makeSynProject.Output());
         return false;
     }
+#if defined(__APPLE__)
+    // On macOS, run the assets_xcassets.sh script as well
+    Process assetsXCAssets;
+    assetsXCAssets.Start("./assets_xcassets.sh",
+                         m_pendingPath + "/engine/docs/");
+    while (assetsXCAssets.IsRunning()) {
+        SDL_Delay(16);
+        BackgroundActivities::g_subtitleText =
+            getLastLine(assetsXCAssets.Output());
+        BackgroundActivities::RenderStartupScreen();
+    }
+    if (assetsXCAssets.GetExitCode() != 0) {
+        ShowError("Failed to run assets_xcassets.sh: " +
+                  assetsXCAssets.Output());
+        return false;
+    }
+#endif
 
     BackgroundActivities::g_loadingText = "Building asset tools";
     BackgroundActivities::RenderStartupScreen();
@@ -595,18 +660,8 @@ void ProjectSelector::Draw() {
                 if (entry.lastClosed.empty()) {
                     entry.lastClosedFormatted = "Never";
                 } else {
-                    std::chrono::sys_seconds timestamp{};
-                    std::istringstream       iss{ entry.lastClosed };
-
-                    if (iss >> std::chrono::parse("%FT%TZ", timestamp)) {
-                        entry.lastClosedFormatted = std::format(
-                            "{:%Y-%m-%d %I:%M:%S %p}",
-                            std::chrono::zoned_time{
-                                std::chrono::current_zone(), timestamp });
-                    } else {
-                        Syngine::Logger::Error(
-                            "Invalid project close timestamp: " +
-                            entry.lastClosed);
+                    if (!_formatTimeToLocal(entry.lastClosed,
+                                            entry.lastClosedFormatted)) {
                         entry.lastClosedFormatted = "Invalid timestamp";
                     }
                 }

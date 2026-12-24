@@ -15,6 +15,7 @@
 #include <SDL3/SDL_filesystem.h>
 
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -366,9 +367,15 @@ class BuildPreparation {
                     Text(file.destination));
         }
         MakeDirectories(backupRoot.parentpath());
-        if (!scl::path::mkdir(backupRoot))
+        std::error_code ec;
+        if (!std::filesystem::create_directory(backupRoot.cstr(), ec)) {
+            if (ec)
+                throw std::runtime_error(
+                    "Cannot create build backup directory: " +
+                    Text(backupRoot) + ": " + ec.message());
             throw std::runtime_error("Previous build backups need recovery: " +
                                      Text(backupRoot));
+        }
         m_backupRoot      = backupRoot;
         m_systemDirectory = system;
         try {
@@ -377,7 +384,12 @@ class BuildPreparation {
                 Write(scene.backup, Read(scene.path), &scene.backupCreated);
             }
             if (!m_generated.empty() && !system.exists()) {
-                m_createdSystemDirectory = scl::path::mkdir(system);
+                m_createdSystemDirectory =
+                    std::filesystem::create_directory(system.cstr(), ec);
+                if (ec)
+                    throw std::runtime_error(
+                        "Cannot create system asset directory: " +
+                        Text(system) + ": " + ec.message());
                 if (!m_createdSystemDirectory &&
                     (!system.isdirectory() || !IsInside(system, assets)))
                     throw std::runtime_error(

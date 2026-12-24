@@ -8,6 +8,7 @@
 
 #include "SceneControls.h"
 #include <Syngine/Math/Math.hpp>
+#include <SDL3/SDL_mouse.h>
 
 Syngine::CameraComponent* EditorScene::editorCamera = nullptr;
 EditorScene::EditorState  EditorScene::editorState;
@@ -96,7 +97,10 @@ void EditorScene::HandleMouseMovement(float x, float y) {
 }
 
 void EditorScene::HandleMouseScroll(float x, float y) {
-    if (!editorState.simulate) {
+    const SDL_MouseButtonFlags buttons = SDL_GetMouseState(nullptr, nullptr);
+    if (!editorState.simulate &&
+        (Syngine::Core::viewportHovered ||
+         (buttons & (SDL_BUTTON_LMASK | SDL_BUTTON_RMASK)))) {
         if (y > 0) {
             cameraSpeed += editorState.DEFAULT_EDITOR_SPEED_INCREMENT;
             if (cameraSpeed > editorState.DEFAULT_MAX_EDITOR_SPEED) {

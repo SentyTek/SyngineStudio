@@ -36,6 +36,8 @@ class BackgroundActivities {
     static bool            g_buildJustTools;
     static int projectBuildState; // 0 = not started, 1 = cmake, 2 = ninja
     static int MAX_POPUP_HEIGHT;
+    static std::string m_lastLine;
+    static std::string m_lastLineOld;
 
 #ifdef _WIN32
     static std::filesystem::path FindMSVC();
