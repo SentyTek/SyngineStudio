@@ -13,6 +13,7 @@
 
 #include "Background.h"
 #include "Process.hpp"
+#include "Syngine/Core/Logger.h"
 #include "Syngine/Utils/Serializer.h"
 
 #include <SDL3/SDL.h>
@@ -485,6 +486,8 @@ bool ProjectSelector::FinishProjectCreation() {
                              (m_newInitGit ? "y" : "n"),
                          m_pendingPath + "/engine/docs/");
 #else
+    Syngine::Logger::Info("Running install_unix.sh " + std::string(m_newName) +
+                          " " + (m_newInitGit ? "y" : "n"));
     makeSynProject.Start("./install_unix.sh " + m_newName + " " +
                              (m_newInitGit ? "y" : "n"),
                          m_pendingPath + "/engine/docs/");
@@ -577,10 +580,19 @@ void ProjectSelector::Draw() {
                                 })) {
                     ShowError("This project folder is already listed.");
                 } else {
+                    Syngine::Logger::Info("Creating new project " +
+                                          m_pendingPath);
+                    if (m_pendingPath.back() == '/' ||
+                        m_pendingPath.back() == '\\') {
+                        m_pendingPath.pop_back();
+                    }
                     auto name = PathText(
                         std::filesystem::path(m_pendingPath).filename());
+                    Syngine::Logger::Info("Creating new project " + name);
                     if (name.empty()) name = m_pendingPath;
-                    m_newName        = SanitizeName(name, false);
+                    Syngine::Logger::Info("Creating new project " + name);
+                    m_newName = SanitizeName(name, false);
+                    Syngine::Logger::Info("Creating new project " + m_newName);
                     m_newInitGit     = true;
                     m_openNewProject = true;
                 }

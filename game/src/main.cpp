@@ -100,11 +100,22 @@ int AppMain(int argc, char* argv[]) {
         (!SDL_RestoreWindow(window) || !SDL_SyncWindow(window)))
         return windowError("Could not restore the project selection window");
 
-    if (!SDL_SetWindowSize(window, 800, 600) ||
-        !SDL_SetWindowPosition(
-            window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED) ||
-        !SDL_SyncWindow(window))
-        return windowError("Could not position the project selection window");
+    if (!SDL_SetWindowSize(window, 800, 600)) {
+        return windowError("Could not resize the project selection window");
+    }
+
+    // Wayland does not support window positioning how kind of them
+    if (!SDL_SetWindowPosition(
+            window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED)) {
+        if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") != 0) {
+            return windowError(
+                "Could not position the project selection window");
+        }
+    }
+
+    if (!SDL_SyncWindow(window)) {
+        return windowError("Could not sync the project selection window");
+    }
 
     SynEditor::ProjectSelector projects;
     if (!projects.Load()) {
@@ -309,14 +320,34 @@ int AppMain(int argc, char* argv[]) {
 
     // Set window
     SynEditor::BackgroundActivities::HideStartupScreen();
-    if (((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0 &&
-         !SDL_RestoreWindow(window)) ||
-        !SDL_SetWindowSize(window, editorWidth, editorHeight) ||
-        !SDL_SetWindowPosition(window, 0, 24) ||
-        (editorMaximized && !SDL_MaximizeWindow(window)) ||
-        (editorFullscreen && !SDL_SetWindowFullscreen(window, true)) ||
-        !SDL_SyncWindow(window))
+    const bool isWayland =
+        SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0;
+
+    if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MAXIMIZED) != 0 &&
+        !SDL_RestoreWindow(window)) {
         return windowError("Could not restore the editor window");
+    }
+
+    if (!SDL_SetWindowSize(window, editorWidth, editorHeight)) {
+        return windowError("Could not resize the editor window");
+    }
+
+    if (!isWayland && !SDL_SetWindowPosition(window, 0, 24)) {
+        return windowError("Could not position the editor window");
+    }
+
+    if (editorMaximized && !SDL_MaximizeWindow(window)) {
+        return windowError("Could not maximize the editor window");
+    }
+
+    if (editorFullscreen && !SDL_SetWindowFullscreen(window, true)) {
+        return windowError("Could not enter fullscreen for the editor window");
+    }
+
+    if (!SDL_SyncWindow(window)) {
+        return windowError("Could not sync the editor window");
+    }
+
     Syngine::Window::_SetRememberWindowSize(true);
     Syngine::Window::SetWindowVisible(true);
     Logger::Info("Starting event loop", true);

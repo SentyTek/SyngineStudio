@@ -187,6 +187,12 @@ void BackgroundActivities::BuildProject(const std::string& sourceDir,
     std::string command =
         "cmake -S " + quote(sourceDir) + " -B " + quote(sourceDir + "/build") +
         " -G Ninja -DCMAKE_BUILD_TYPE=" + (releaseMode ? "Release" : "Debug");
+#if defined(__linux__)
+    command += " -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++";
+    // Switching compilers makes CMake reset its cache. Configure once more to
+    // ensure the requested build type is applied after that reset.
+    command += " && " + command;
+#endif
 #ifdef _WIN32
     auto vcvars = FindMSVC();
     if (vcvars.empty()) {
@@ -235,9 +241,11 @@ bool BackgroundActivities::UpdateProjectBuild() {
     }
 
     // write to log to help debug errors
-    if (!g_projectProcess.Output().empty()) {
-        m_lastLine = g_projectProcess.Output().substr(
-            g_projectProcess.Output().find_last_of("\n") + 1);
+    const std::string output = g_projectProcess.Output();
+    if (!output.empty()) {
+        const auto newline = output.find_last_of('\n');
+        m_lastLine = output.substr(newline == std::string::npos ? 0
+                                                               : newline + 1);
     }
     if (m_lastLine != m_lastLineOld) {
         Syngine::Logger::LogF(
